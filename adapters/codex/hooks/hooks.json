@@ -1,0 +1,27 @@
+{
+  "description": "Evaluate Codex shell, apply_patch and MCP calls; observe their completion and session lifecycle.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|apply_patch|mcp__.*)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${PLUGIN_ROOT}/hooks/guard_hook.py\"",
+            "timeout": 120,
+            "statusMessage": "Checking tool call with Agent Guardrail"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "python3 \"${PLUGIN_ROOT}/hooks/guard_hook.py\"", "timeout": 10}]}
+    ],
+    "SessionEnd": [
+      {"hooks": [{"type": "command", "command": "python3 \"${PLUGIN_ROOT}/hooks/guard_hook.py\"", "timeout": 3}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "^(Bash|apply_patch|mcp__.*)$", "hooks": [{"type": "command", "command": "python3 \"${PLUGIN_ROOT}/hooks/guard_hook.py\"", "timeout": 10}]}
+    ]
+  }
+}

@@ -1,0 +1,69 @@
+"""Thin Hermes adapter. Policies and approvals belong to the independent Guardian."""
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+from typing import Any
+
+# Linked checkout works directly; copied installations need the repository package
+# installed in the same Python environment as Hermes (see README).
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from guardian.client import evaluate, event
+
+TOOL_NAMES = {
+    'terminal': 'exec', 'bash': 'exec', 'shell': 'exec',
+    'patch': 'apply_patch', 'write': 'write_file', 'read': 'read_file',
+}
+
+
+def before_tool_call(tool_name: str, args: dict | None = None, task_id: str = '', **kwargs: Any):
+    try:
+        arguments = args if args is not None else kwargs.get('tool_input', {})
+        if not isinstance(arguments, dict):
+            raise ValueError('Tool arguments must be an object')
+        arguments = dict(arguments)
+        if kwargs.get('cwd') and 'cwd' not in arguments:
+            arguments['cwd'] = kwargs['cwd']
+        result = evaluate('hermes', {
+            'tool_name': TOOL_NAMES.get(tool_name.lower(), tool_name),
+            'native_tool_name': tool_name,
+            'arguments': arguments,
+            'session_id': kwargs.get('session_id') or task_id or None,
+            'tool_call_id': kwargs.get('tool_call_id'),
+            'capabilities': {'can_block': True, 'reports_tool_outcomes': True, 'can_resume_paused_call': False},
+        })
+        if result['decision'] == 'allow':
+            return None
+        approval = f" (approval ID: {result['approval_id']}; review in Guardian and submit an exact retry)" if result.get('approval_id') else ''
+        return {'action': 'block', 'message': f"Guardian: {result.get('reason', 'Blocked')}{approval}"}
+    except Exception as exc:
+        return {'action': 'block', 'message': f'Guardian unavailable; failing closed: {exc}'}
+
+
+def observe(kind, **fields):
+    try:
+        event('hermes', kind, **fields)
+    except Exception as exc:
+        print(f'Guardian telemetry unavailable: {exc}', file=sys.stderr)
+
+
+def post_tool_call(tool_name: str, args=None, result=None, task_id='', duration_ms=None, **kwargs):
+    observe('tool.failed' if kwargs.get('error') else 'tool.completed',
+            session_id=kwargs.get('session_id') or task_id or None,
+            tool_call_id=kwargs.get('tool_call_id'), native_tool_name=tool_name,
+            duration_ms=duration_ms)
+
+
+def pre_approval_request(command='', description='', session_key='', **kwargs):
+    observe('approval.requested', session_id=session_key, description=description)
+
+
+def post_approval_response(command='', choice='', session_key='', **kwargs):
+    observe('permission.resolved', session_id=session_key, choice=choice)
+
+
+def register(ctx):
+    ctx.register_hook('pre_tool_call', before_tool_call)
+    ctx.register_hook('post_tool_call', post_tool_call)
+    ctx.register_hook('pre_approval_request', pre_approval_request)
+    ctx.register_hook('post_approval_response', post_approval_response)

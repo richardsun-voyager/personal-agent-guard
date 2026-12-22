@@ -1,0 +1,40 @@
+# Replace this root before using Guardian on another machine.
+state_dir = "~/.local/state/agent-guardian"
+retention_days = 30
+
+[projects.agent_guardrail]
+root = "/home/sxb/Documents/agent_guardrail"
+
+[profiles.default]
+trusted_destinations = []
+# Legacy score settings: approval requests do not accumulate risk or cause lockout.
+# approval_threshold is accepted for compatibility; block_threshold caps denial history.
+approval_threshold = 4
+block_threshold = 8
+
+# Optional restrictive rules; baseline hard blocks cannot be overridden.
+# [[profiles.default.rules]]
+# id = "review-git-push"
+# kind = "shell"
+# pattern = "git push"
+# effect = "approval_required"
+
+[clients.claude-code]
+profile = "default"
+projects = ["agent_guardrail"]
+
+[clients.codex]
+profile = "default"
+projects = ["agent_guardrail"]
+
+[clients.openclaw]
+profile = "default"
+projects = ["agent_guardrail"]
+
+[clients.hermes]
+profile = "default"
+projects = ["agent_guardrail"]
+
+[clients.opencode]
+profile = "default"
+projects = ["agent_guardrail"]

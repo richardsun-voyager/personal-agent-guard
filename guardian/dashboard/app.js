@@ -1,0 +1,916 @@
+const SVG_NS = "http://www.w3.org/2000/svg"
+const el = (id) => document.getElementById(id)
+
+let snapshot = null
+let stream = null
+let activeTab = "overview"
+let activeDecision = ""
+let searchQuery = ""
+let groupBySession = false
+let analysisModelTouched = false
+let lastAnalysisText = ""
+let toastTimer = null
+const expandedEvents = new Set()
+
+const node = (tag, text, className) => {
+  const value = document.createElement(tag)
+  if (text !== undefined && text !== null) value.textContent = String(text)
+  if (className) value.className = className
+  return value
+}
+
+const svgNode = (tag, attrs = {}, className) => {
+  const value = document.createElementNS(SVG_NS, tag)
+  for (const [k, v] of Object.entries(attrs)) value.setAttribute(k, String(v))
+  if (className) value.setAttribute("class", className)
+  return value
+}
+
+function showToast(message, isError = false) {
+  const toast = el("toast")
+  toast.textContent = message
+  toast.className = isError ? "toast toast-error" : "toast"
+  toast.hidden = false
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => { toast.hidden = true }, 3200)
+}
+
+async function api(path, body) {
+  const response = await fetch(
+    path,
+    body === undefined
+      ? {}
+      : {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+  )
+  const result = await response.json()
+  if (!response.ok) throw new Error(result.error || result.reason || `HTTP ${response.status}`)
+  return result
+}
+
+function setConnection(state, label) {
+  const pill = el("connection")
+  pill.className = `status-pill ${state}`
+  el("connection-label").textContent = label
+}
+
+function formatRemaining(expiresSec) {
+  const delta = Math.max(0, Math.floor(expiresSec - Date.now() / 1000))
+  if (delta <= 0) return "Expired"
+  const mins = Math.floor(delta / 60)
+  const secs = delta % 60
+  return mins > 0 ? `${mins}m ${String(secs).padStart(2, "0")}s left` : `${secs}s left`
+}
+
+function formatTime(ts) {
+  return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+}
+
+function formatDateTime(ts) {
+  return new Date(ts * 1000).toLocaleString()
+}
+
+function summarizeAction(action) {
+  if (!action || typeof action !== "object") return ""
+  const tool = action.native_tool_name || action.kind || "tool"
+  const args = action.arguments || {}
+  const target =
+    args.command ||
+    args.cmd ||
+    (Array.isArray(args.path) ? args.path.join(", ") : args.path) ||
+    args.file_path ||
+    args.url ||
+    args.query ||
+    ""
+  const compact = String(target).replace(/\s+/g, " ").trim()
+  if (!compact) return tool
+  const clipped = compact.length > 110 ? `${compact.slice(0, 110)}…` : compact
+  return `${tool} · ${clipped}`
+}
+
+function extractPreview(action) {
+  if (!action || typeof action !== "object") return null
+  const args = action.arguments || {}
+  if (typeof args.command === "string" && args.command.trim()) {
+    return { label: "Shell command", text: args.command }
+  }
+  if (typeof args.content === "string" && args.content.length) {
+    return { label: "File content preview", text: args.content }
+  }
+  if (typeof args.patch === "string" && args.patch.length) {
+    return { label: "Patch preview", text: args.patch }
+  }
+  if (typeof args.patchText === "string" && args.patchText.length) {
+    return { label: "Patch preview", text: args.patchText }
+  }
+  if (typeof args.url === "string" && args.url.length) {
+    return { label: "Target URL", text: `${args.method || "GET"} ${args.url}` }
+  }
+  return null
+}
+
+function switchTab(name) {
+  activeTab = name
+  for (const button of document.querySelectorAll(".tab")) {
+    const selected = button.dataset.tab === name
+    button.classList.toggle("is-active", selected)
+    button.setAttribute("aria-selected", String(selected))
+  }
+  for (const panel of document.querySelectorAll(".tab-panel")) {
+    panel.hidden = panel.dataset.panel !== name
+  }
+}
+
+function renderKpis(data) {
+  const stats = data.stats || {}
+  const d24 = stats.decisions_24h || { allow: 0, approval_required: 0, block: 0 }
+  const dTot = stats.decisions_total || { allow: 0, approval_required: 0, block: 0 }
+  const ap = stats.approvals || { pending: 0, approved: 0, rejected: 0 }
+  const decided24 = d24.allow + d24.approval_required + d24.block
+  const allowPct = decided24 ? `${Math.round((d24.allow / decided24) * 100)}% of 24h` : "No decisions yet"
+  const blockPct = decided24 ? `${Math.round((d24.block / decided24) * 100)}% of 24h` : "0% of 24h"
+  const onlineClients = new Set(
+    data.instances.filter((item) => item.connectivity === "recent activity").map((item) => item.client),
+  ).size
+  const observedClients = new Set(data.instances.map((item) => item.client)).size
+
+  const cards = [
+    {
+      label: "Incoming Events (24h)",
+      value: stats.events_24h ?? data.events.length,
+      sub: `${stats.total_events ?? data.events.length} total retained`,
+      tone: "kpi-cyan",
+    },
+    {
+      label: "Pending Approvals",
+      value: ap.pending ?? data.approvals.filter((a) => a.status === "pending").length,
+      sub: `${ap.approved ?? 0} approved · ${ap.rejected ?? 0} rejected`,
+      tone: "kpi-amber",
+      alert: (ap.pending ?? 0) > 0,
+      onClick: () => switchTab("approvals"),
+    },
+    {
+      label: "Blocked (24h)",
+      value: d24.block,
+      sub: `${blockPct} · ${dTot.block} total`,
+      tone: "kpi-rose",
+    },
+    {
+      label: "Needs Review (24h)",
+      value: d24.approval_required,
+      sub: `${dTot.approval_required} total escalated`,
+      tone: "kpi-amber",
+    },
+    {
+      label: "Allowed (24h)",
+      value: d24.allow,
+      sub: `${allowPct} · ${dTot.allow} total`,
+      tone: "kpi-teal",
+    },
+    {
+      label: "Observed Agents",
+      value: `${observedClients}/${data.clients.length}`,
+      sub: `${onlineClients} active recently`,
+      tone: "kpi-cyan",
+      onClick: () => switchTab("policies"),
+    },
+  ]
+
+  el("kpis").replaceChildren(
+    ...cards.map((item) => {
+      const classes = ["kpi-card", item.tone]
+      if (item.alert) classes.push("kpi-alert")
+      if (item.onClick) classes.push("kpi-clickable")
+      const card = node("article", undefined, classes.join(" "))
+      card.append(
+        node("span", item.label, "kpi-label"),
+        node("span", item.value, "kpi-value"),
+        node("span", item.sub, "kpi-sub"),
+      )
+      if (item.onClick) card.addEventListener("click", item.onClick)
+      return card
+    }),
+  )
+}
+
+function renderUrgentBanner(data) {
+  const pending = data.approvals.filter((item) => item.status === "pending")
+  const badge = el("tab-approvals-badge")
+  badge.textContent = String(pending.length)
+  badge.hidden = pending.length === 0
+
+  const banner = el("urgent-approvals")
+  if (!pending.length) {
+    banner.hidden = true
+    banner.replaceChildren()
+    return
+  }
+  banner.hidden = false
+  const textWrap = node("div", undefined, "urgent-banner-text")
+  textWrap.append(
+    node("span", `${pending.length} pending approval request${pending.length > 1 ? "s" : ""} awaiting review`, "urgent-banner-title"),
+    node("span", `Next expiry: ${formatRemaining(pending[0].expires)} · ${pending[0].client}`, "muted"),
+  )
+  const btn = node("button", "Review Approval Queue", "btn btn-approve btn-sm")
+  btn.type = "button"
+  btn.addEventListener("click", () => switchTab("approvals"))
+  banner.replaceChildren(textWrap, btn)
+}
+
+function renderTelemetryChart(data) {
+  const wrap = el("telemetry-chart")
+  const buckets = data.stats?.hourly_24h || []
+  if (!buckets.length) {
+    wrap.replaceChildren(node("div", "No hourly telemetry available yet.", "empty-state"))
+    return
+  }
+
+  const width = 760
+  const height = 180
+  const pad = { top: 14, right: 12, bottom: 26, left: 32 }
+  const plotW = width - pad.left - pad.right
+  const plotH = height - pad.top - pad.bottom
+  const totals = buckets.map((b) => b.allow + b.approval_required + b.block + b.other)
+  const maxVal = Math.max(4, ...totals)
+
+  const svg = svgNode("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": "24-hour event counts" }, "telemetry-svg")
+
+  for (const frac of [0, 0.5, 1]) {
+    const y = pad.top + plotH - frac * plotH
+    svg.append(svgNode("line", { x1: pad.left, y1: y, x2: width - pad.right, y2: y }, "chart-gridline"))
+    const label = svgNode("text", { x: pad.left - 6, y: y + 3, "text-anchor": "end" }, "chart-axis-label")
+    label.textContent = String(Math.round(maxVal * frac))
+    svg.append(label)
+  }
+
+  const step = plotW / buckets.length
+  const barW = Math.max(8, step * 0.62)
+
+  buckets.forEach((bucket, index) => {
+    const x = pad.left + index * step + (step - barW) / 2
+    const total = totals[index]
+    const group = svgNode("g")
+    const title = svgNode("title")
+    title.textContent = `${bucket.hour_utc} UTC — Total: ${total} (Allow: ${bucket.allow}, Review: ${bucket.approval_required}, Block: ${bucket.block}, Lifecycle: ${bucket.other})`
+    group.append(title)
+
+    if (total === 0) {
+      group.append(svgNode("rect", { x, y: pad.top + plotH - 3, width: barW, height: 3, rx: 1.5 }, "bar-empty"))
+    } else {
+      let yCursor = pad.top + plotH
+      const segments = [
+        ["other", "bar-other"],
+        ["allow", "bar-allow"],
+        ["approval_required", "bar-review"],
+        ["block", "bar-block"],
+      ]
+      for (const [key, cls] of segments) {
+        const count = bucket[key]
+        if (!count) continue
+        const segH = Math.max(2, (count / maxVal) * plotH)
+        yCursor -= segH
+        group.append(svgNode("rect", { x, y: yCursor, width: barW, height: segH, rx: 1.5 }, cls))
+      }
+    }
+
+    if (index % 4 === 0 || index === buckets.length - 1) {
+      const axis = svgNode("text", { x: x + barW / 2, y: height - 8, "text-anchor": "middle" }, "chart-axis-label")
+      axis.textContent = bucket.hour_utc
+      group.append(axis)
+    }
+    svg.append(group)
+  })
+
+  wrap.replaceChildren(svg)
+}
+
+function renderClientBreakdown(data) {
+  const byClient = data.stats?.by_client_24h || {}
+  const rows = data.clients.map((client) => {
+    const instances = data.instances.filter((item) => item.client === client)
+    const recent = instances.some((item) => item.connectivity === "recent activity")
+    const dotClass = recent ? "dot-online" : instances.length ? "dot-stale" : "dot-offline"
+    const metrics = byClient[client] || { total: 0, allow: 0, approval_required: 0, block: 0 }
+
+    const row = node("div", undefined, "client-row")
+    const left = node("div", undefined, "client-name-wrap")
+    left.append(node("span", undefined, `status-dot ${dotClass}`), node("span", client, "client-name"))
+
+    const right = node("div", undefined, "mini-metrics")
+    right.append(
+      node("span", `A:${metrics.allow}`, "mini-pill mini-allow"),
+      node("span", `R:${metrics.approval_required}`, "mini-pill mini-review"),
+      node("span", `B:${metrics.block}`, "mini-pill mini-block"),
+    )
+    row.append(left, right)
+    return row
+  })
+  el("client-breakdown").replaceChildren(...rows)
+}
+
+function buildEventRow(event) {
+  const decision = event.body?.decision
+  const effect = decision?.decision || ""
+  const rowTone =
+    effect === "allow"
+      ? "event-row-allow"
+      : effect === "approval_required"
+        ? "event-row-review"
+        : effect === "block"
+          ? "event-row-block"
+          : "event-row-lifecycle"
+
+  const badgeClass =
+    effect === "allow"
+      ? "badge-allow"
+      : effect === "approval_required"
+        ? "badge-review"
+        : effect === "block"
+          ? "badge-block"
+          : "badge-neutral"
+
+  const badgeLabel =
+    effect === "approval_required"
+      ? "REVIEW"
+      : effect
+        ? effect.toUpperCase()
+        : event.kind
+
+  const row = node("article", undefined, `event-row ${rowTone}`)
+  const top = node("div", undefined, "event-top")
+  const left = node("div", undefined, "event-left")
+  left.append(
+    node("span", badgeLabel, `decision-badge ${badgeClass}`),
+    node("span", event.client, "chip"),
+  )
+  if (event.session) {
+    left.append(node("span", `session:${event.session.slice(0, 18)}`, "chip"))
+  }
+  if (decision?.session_risk_score > 0) {
+    left.append(node("span", `denial-score:${decision.session_risk_score}`, "chip chip-risk"))
+  }
+
+  const headline = summarizeAction(event.body?.action) || event.body?.native_tool_name || event.kind
+  left.append(node("span", headline, "action-headline"))
+
+  const right = node("div", undefined, "event-right")
+  right.append(node("span", formatTime(event.timestamp)))
+  top.append(left, right)
+  row.append(top)
+
+  if (decision?.reason) {
+    row.append(node("div", decision.reason, "event-reason"))
+  }
+
+  const details = node("details")
+  if (expandedEvents.has(event.id)) details.open = true
+  details.addEventListener("toggle", () => {
+    if (details.open) expandedEvents.add(event.id)
+    else expandedEvents.delete(event.id)
+  })
+  details.append(
+    node("summary", "Inspect event payload"),
+    node("pre", JSON.stringify(event.body, null, 2), "code-block"),
+  )
+  row.append(details)
+  return row
+}
+
+function renderEvents() {
+  if (!snapshot) return
+  const agentFilter = el("filter").value
+  const q = searchQuery.trim().toLowerCase()
+
+  const filtered = snapshot.events.filter((event) => {
+    if (agentFilter && event.client !== agentFilter) return false
+    const effect = event.body?.decision?.decision || ""
+    if (activeDecision && effect !== activeDecision) return false
+    if (q) {
+      const hay = JSON.stringify({
+        client: event.client,
+        session: event.session,
+        kind: event.kind,
+        body: event.body,
+      }).toLowerCase()
+      if (!hay.includes(q)) return false
+    }
+    return true
+  })
+
+  const container = el("events")
+  if (!filtered.length) {
+    container.replaceChildren(node("div", "No matching events recorded.", "empty-state"))
+    return
+  }
+
+  if (!groupBySession) {
+    container.replaceChildren(...filtered.map(buildEventRow))
+    return
+  }
+
+  const groups = new Map()
+  for (const event of filtered) {
+    const key = `${event.client}::${event.session || "(no-session)"}`
+    if (!groups.has(key)) {
+      groups.set(key, { client: event.client, session: event.session || "(no-session)", events: [] })
+    }
+    groups.get(key).events.push(event)
+  }
+
+  container.replaceChildren(
+    ...Array.from(groups.values()).map((group) => {
+      const box = node("div", undefined, "session-group")
+      const header = node("div", undefined, "session-group-header")
+      header.append(
+        node("span", `${group.client} · session ${group.session}`, "session-group-title"),
+        node("span", `${group.events.length} event${group.events.length > 1 ? "s" : ""}`),
+      )
+      box.append(header, ...group.events.map(buildEventRow))
+      return box
+    }),
+  )
+}
+
+function renderApprovals(data) {
+  const container = el("approvals")
+  if (!data.approvals.length) {
+    container.replaceChildren(node("div", "All clear — no pending or active approvals.", "empty-state"))
+    return
+  }
+
+  container.replaceChildren(
+    ...data.approvals.map((approval) => {
+      const req = approval.body?.request || {}
+      const action = req.action || {}
+      const reason = approval.body?.reason || "Requires explicit human review"
+      const preview = extractPreview(action)
+      const isApproved = approval.status === "approved"
+
+      const card = node("article", undefined, isApproved ? "approval-card approval-card-approved" : "approval-card")
+
+      const top = node("div", undefined, "approval-top")
+      const badges = node("div", undefined, "approval-badges")
+      badges.append(
+        node("span", approval.status.toUpperCase(), `decision-badge ${isApproved ? "badge-allow" : "badge-review"}`),
+        node("span", approval.client, "chip"),
+      )
+      if (approval.session) badges.append(node("span", `session:${approval.session.slice(0, 20)}`, "chip"))
+      if (action.kind) badges.append(node("span", action.kind, "chip"))
+
+      const countdown = node("span", formatRemaining(approval.expires), "approval-countdown")
+      countdown.dataset.expires = String(approval.expires)
+      top.append(badges, countdown)
+      card.append(top)
+
+      card.append(
+        node("div", summarizeAction(action) || "Tool invocation", "action-headline"),
+        node("div", reason, "event-reason"),
+      )
+
+      const pathVal = action.arguments?.path || action.arguments?.file_path
+      const cwdVal = action.arguments?.cwd
+      if (pathVal || cwdVal) {
+        const metaRow = node("div", undefined, "approval-badges")
+        if (pathVal) metaRow.append(node("span", `path: ${Array.isArray(pathVal) ? pathVal.join(", ") : pathVal}`, "chip"))
+        if (cwdVal) metaRow.append(node("span", `cwd: ${cwdVal}`, "chip"))
+        card.append(metaRow)
+      }
+
+      if (preview) {
+        const previewWrap = node("div")
+        previewWrap.append(
+          node("div", preview.label, "approval-preview-label"),
+          node("pre", preview.text, "code-block"),
+        )
+        card.append(previewWrap)
+      }
+
+      const details = node("details")
+      details.append(
+        node("summary", "Inspect full redacted approval JSON"),
+        node("pre", JSON.stringify(approval.body, null, 2), "code-block"),
+      )
+      card.append(details)
+
+      const footer = node("div", undefined, "approval-footer")
+      const idRow = node("div", undefined, "approval-id-row")
+      idRow.append(node("span", `ID: ${approval.id}`))
+      const copyBtn = node("button", "Copy ID", "btn btn-ghost btn-sm")
+      copyBtn.type = "button"
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(approval.id)
+          showToast("Approval ID copied to clipboard")
+        } catch {
+          showToast("Could not access clipboard", true)
+        }
+      })
+      idRow.append(copyBtn)
+
+      const actions = node("div", undefined, "approval-actions")
+      for (const [choice, label, cls] of [
+        ["approved", "Approve exact retry", "btn btn-approve btn-sm"],
+        ["rejected", "Reject", "btn btn-reject btn-sm"],
+      ]) {
+        const button = node("button", label, cls)
+        button.type = "button"
+        button.disabled = approval.status !== "pending"
+        button.addEventListener("click", async () => {
+          button.disabled = true
+          try {
+            await api(`/v1/approvals/${approval.id}/resolve`, { choice })
+            showToast(choice === "approved" ? "Approved exact retry for 5 minutes" : "Approval request rejected")
+            render(await api("/v1/status"))
+          } catch (error) {
+            showToast(error.message, true)
+            button.disabled = false
+          }
+        })
+        actions.append(button)
+      }
+
+      footer.append(idRow, actions)
+      card.append(footer)
+      return card
+    }),
+  )
+}
+
+function renderAgentsAndPolicies(data) {
+  el("agents").replaceChildren(
+    ...data.clients.map((client) => {
+      const instances = data.instances.filter((item) => item.client === client)
+      const recent = instances.some((item) => item.connectivity === "recent activity")
+      const statusText = recent ? "Active" : instances.length ? "Stale" : "Unobserved"
+      const badgeCls = recent ? "badge-allow" : instances.length ? "badge-review" : "badge-neutral"
+
+      const card = node("article", undefined, "agent-card")
+      const head = node("div", undefined, "agent-card-head")
+      head.append(node("h3", client), node("span", statusText, `decision-badge ${badgeCls}`))
+      card.append(head)
+
+      if (!instances.length) {
+        card.append(node("p", "No adapter telemetry received yet.", "muted"))
+      } else {
+        for (const item of instances) {
+          card.append(
+            node("div", `${item.id}`, "action-headline"),
+            node("p", `Last seen: ${formatDateTime(item.seen)}`, "muted"),
+          )
+          const caps = node("div", undefined, "cap-list")
+          for (const [k, v] of Object.entries(item.capabilities || {})) {
+            caps.append(node("span", `${k}: ${v}`, "chip"))
+          }
+          if (caps.childElementCount) card.append(caps)
+        }
+      }
+      return card
+    }),
+  )
+
+  const projectEntries = Object.entries(data.projects || {})
+  el("projects-view").replaceChildren(
+    ...projectEntries.map(([name, info]) => {
+      const item = node("div", undefined, "kv-item")
+      const head = node("div", undefined, "kv-head")
+      head.append(node("h3", name))
+      if (projectEntries.length > 1) {
+        const removeBtn = node("button", "Remove", "btn btn-reject btn-sm")
+        removeBtn.type = "button"
+        removeBtn.addEventListener("click", async () => {
+          removeBtn.disabled = true
+          try {
+            await api("/v1/config/projects/remove", { project_id: name })
+            showToast(`Removed protected folder ${name}`)
+            render(await api("/v1/status"))
+          } catch (error) {
+            showToast(error.message, true)
+            removeBtn.disabled = false
+          }
+        })
+        head.append(removeBtn)
+      }
+      item.append(head, node("div", info.root || "", "kv-path"))
+      if (info.profile) {
+        item.append(node("span", `profile: ${info.profile}`, "chip"))
+      }
+      return item
+    }),
+  )
+
+  const defaultTrusted = data.policies?.default?.trusted_destinations || []
+  const domainsWrap = el("trusted-domains-view")
+  if (!defaultTrusted.length) {
+    domainsWrap.replaceChildren(node("span", "No trusted domains allowlisted yet (all external HTTPS reads require approval).", "muted"))
+  } else {
+    domainsWrap.replaceChildren(
+      ...defaultTrusted.map((domain) => {
+        const pill = node("span", undefined, "domain-chip")
+        pill.append(node("span", domain))
+        const rm = node("button", "×", "chip-remove")
+        rm.type = "button"
+        rm.title = `Remove ${domain}`
+        rm.addEventListener("click", async () => {
+          try {
+            await api("/v1/config/trusted-destinations", { profile: "default", remove: domain })
+            showToast(`Removed ${domain} from trusted destinations`)
+            render(await api("/v1/status"))
+          } catch (error) {
+            showToast(error.message, true)
+          }
+        })
+        pill.append(rm)
+        return pill
+      }),
+    )
+  }
+
+  const profileEntries = Object.entries(data.policies || {})
+  el("profiles-view").replaceChildren(
+    ...profileEntries.map(([name, prof]) => {
+      const card = node("div", undefined, "profile-card")
+      card.append(node("h3", name))
+      const chips = node("div", undefined, "cap-list")
+      chips.append(
+        node("span", `block_threshold: ${prof.block_threshold ?? 8}`, "chip"),
+        node("span", `trusted_destinations: ${(prof.trusted_destinations || []).length}`, "chip"),
+        node("span", `custom_rules: ${(prof.rules || []).length}`, "chip"),
+      )
+      card.append(chips)
+      for (const rule of prof.rules || []) {
+        const row = node("div", undefined, "rule-row")
+        row.append(
+          node("span", `${rule.id} (${rule.kind || "any"})`),
+          node("span", rule.pattern),
+          node("span", rule.effect, `decision-badge ${rule.effect === "block" ? "badge-block" : "badge-review"}`),
+        )
+        card.append(row)
+      }
+      return card
+    }),
+  )
+
+  el("policies").textContent = JSON.stringify({ profiles: data.policies, projects: data.projects }, null, 2)
+}
+
+function syncSelectClients(selectEl, clients) {
+  const current = selectEl.value
+  const existingValues = Array.from(selectEl.options).map((o) => o.value)
+  const expectedValues = ["", ...clients]
+  if (existingValues.join("|") === expectedValues.join("|")) return
+  selectEl.replaceChildren(
+    node("option", "All agents"),
+    ...clients.map((client) => {
+      const option = node("option", client)
+      option.value = client
+      return option
+    }),
+  )
+  selectEl.firstChild.value = ""
+  selectEl.value = expectedValues.includes(current) ? current : ""
+}
+
+function renderAnalysisStatus(data) {
+  const info = data.analysis || {}
+  const keyConfigured = Boolean(info.api_key_configured)
+  const pill = el("analysis-key-status")
+  pill.className = keyConfigured ? "status-pill status-online" : "status-pill status-warn"
+  el("analysis-key-label").textContent = keyConfigured ? "OLLAMA_API_KEY ready" : "OLLAMA_API_KEY missing"
+  el("analysis-setup-hint").hidden = keyConfigured
+  if (!analysisModelTouched && info.default_model) {
+    el("analysis-model").value = info.default_model
+  }
+}
+
+function renderMode(mode) {
+  const active = mode || "normal"
+  const switcher = el("mode-switcher")
+  switcher.hidden = false
+  for (const btn of switcher.querySelectorAll(".mode-btn")) {
+    btn.classList.toggle("is-active", btn.dataset.mode === active)
+  }
+}
+
+function render(data) {
+  snapshot = data
+  el("last-sync").textContent = `Synced ${formatTime(Date.now() / 1000)}`
+  el("last-sync").hidden = false
+  el("refresh-btn").hidden = false
+  renderMode(data.mode)
+
+  syncSelectClients(el("filter"), data.clients)
+  syncSelectClients(el("analysis-client"), data.clients)
+
+  renderKpis(data)
+  renderUrgentBanner(data)
+  renderTelemetryChart(data)
+  renderClientBreakdown(data)
+  renderEvents()
+  renderApprovals(data)
+  renderAgentsAndPolicies(data)
+  renderAnalysisStatus(data)
+}
+
+async function runTrajectoryAnalysis(dryRun) {
+  const periodSelect = el("analysis-period").value
+  const period = periodSelect === "custom" ? el("analysis-custom-period").value.trim() : periodSelect
+  const client = el("analysis-client").value || null
+  const model = el("analysis-model").value.trim() || "glm-5.3-flash"
+
+  if (!period) {
+    el("analysis-error").textContent = "Enter a custom lookback period (e.g. 24h, 7d, 90m)."
+    return
+  }
+
+  const runBtn = el("analysis-run-btn")
+  const dryBtn = el("analysis-dryrun-btn")
+  const copyBtn = el("analysis-copy-btn")
+  runBtn.disabled = true
+  dryBtn.disabled = true
+  el("analysis-error").textContent = ""
+  el("analysis-output").textContent = dryRun
+    ? "Building redacted trajectory preview…"
+    : `Analyzing trajectories (${period}) with Ollama Cloud model ${model}…`
+
+  try {
+    const result = await api("/v1/analysis/trajectories", {
+      period,
+      client,
+      model,
+      dry_run: dryRun,
+    })
+    lastAnalysisText = result.analysis || ""
+    el("analysis-output").textContent = lastAnalysisText
+    copyBtn.disabled = !lastAnalysisText
+
+    const meta = el("analysis-status")
+    meta.hidden = false
+    meta.replaceChildren(
+      node("span", result.dry_run ? "DRY RUN PREVIEW" : "OLLAMA CLOUD REPORT", `decision-badge ${result.dry_run ? "badge-neutral" : "badge-allow"}`),
+      node("span", `model: ${result.model}`, "chip"),
+      node("span", `period: ${result.period}`, "chip"),
+      node("span", `scope: ${result.client || "all agents"}`, "chip"),
+      node("span", `generated: ${formatTime(result.generated_at)}`, "chip"),
+    )
+    showToast(result.dry_run ? "Generated redacted trajectory preview" : "Trajectory analysis complete")
+  } catch (error) {
+    el("analysis-error").textContent = error.message
+    el("analysis-output").textContent = "Analysis could not be completed. See error above."
+    showToast(error.message, true)
+  } finally {
+    runBtn.disabled = false
+    dryBtn.disabled = false
+  }
+}
+
+async function connect() {
+  try {
+    render(await api("/v1/status"))
+    el("login-gate").hidden = true
+    el("console").hidden = false
+    el("login-notice").textContent = ""
+    el("notice").textContent = ""
+    setConnection("status-online", "Guardian online")
+    stream?.close()
+    stream = new EventSource("/v1/stream")
+    stream.onmessage = (event) => {
+      render(JSON.parse(event.data))
+      setConnection("status-online", "Guardian online")
+    }
+    stream.onerror = () => {
+      setConnection("status-warn", "Reconnecting")
+    }
+  } catch {
+    el("console").hidden = true
+    el("login-gate").hidden = false
+    el("last-sync").hidden = true
+    el("refresh-btn").hidden = true
+    el("mode-switcher").hidden = true
+    setConnection("status-warn", "Locked")
+  }
+}
+
+// Event Listeners
+el("login").addEventListener("submit", async (event) => {
+  event.preventDefault()
+  el("login-notice").textContent = ""
+  try {
+    await api("/login", { token: el("token").value })
+    el("token").value = ""
+    await connect()
+  } catch (error) {
+    el("login-notice").textContent = error.message
+  }
+})
+
+el("refresh-btn").addEventListener("click", async () => {
+  try {
+    render(await api("/v1/status"))
+    showToast("Telemetry refreshed")
+  } catch (error) {
+    showToast(error.message, true)
+  }
+})
+
+for (const modeBtn of document.querySelectorAll("#mode-switcher .mode-btn")) {
+  modeBtn.addEventListener("click", async () => {
+    try {
+      const res = await api("/v1/mode", { mode: modeBtn.dataset.mode })
+      renderMode(res.mode)
+      showToast(`Protection mode set to ${res.mode.replace("_", "-")}`)
+      render(await api("/v1/status"))
+    } catch (error) {
+      showToast(error.message, true)
+    }
+  })
+}
+
+el("add-project-form").addEventListener("submit", async (event) => {
+  event.preventDefault()
+  const rootInput = el("new-project-root")
+  const root = rootInput.value.trim()
+  if (!root) return
+  const hooks = Array.from(document.querySelectorAll('#add-project-form input[name="install_hook"]:checked')).map((c) => c.value)
+  try {
+    const res = await api("/v1/config/projects", { root, install_hooks: hooks })
+    rootInput.value = ""
+    const hookSummary = Object.keys(res.hooks || {}).length
+      ? ` (hooks: ${Object.entries(res.hooks).map(([k, v]) => `${k}=${v}`).join(", ")})`
+      : ""
+    showToast(`Protected folder added: ${res.project_id}${hookSummary}`)
+    render(await api("/v1/status"))
+  } catch (error) {
+    showToast(error.message, true)
+  }
+})
+
+el("add-domain-form").addEventListener("submit", async (event) => {
+  event.preventDefault()
+  const input = el("new-trusted-domain")
+  const domain = input.value.trim()
+  if (!domain) return
+  try {
+    await api("/v1/config/trusted-destinations", { profile: "default", add: domain })
+    input.value = ""
+    showToast(`Added trusted HTTPS domain: ${domain}`)
+    render(await api("/v1/status"))
+  } catch (error) {
+    showToast(error.message, true)
+  }
+})
+
+for (const tabBtn of document.querySelectorAll(".tab")) {
+  tabBtn.addEventListener("click", () => switchTab(tabBtn.dataset.tab))
+}
+
+for (const pillBtn of document.querySelectorAll("#decision-filters .pill-btn")) {
+  pillBtn.addEventListener("click", () => {
+    activeDecision = pillBtn.dataset.decision
+    for (const item of document.querySelectorAll("#decision-filters .pill-btn")) {
+      item.classList.toggle("is-active", item === pillBtn)
+    }
+    renderEvents()
+  })
+}
+
+el("filter").addEventListener("change", renderEvents)
+el("search").addEventListener("input", (event) => {
+  searchQuery = event.target.value
+  renderEvents()
+})
+el("group-sessions").addEventListener("change", (event) => {
+  groupBySession = event.target.checked
+  renderEvents()
+})
+
+el("analysis-period").addEventListener("change", (event) => {
+  el("analysis-custom-wrap").hidden = event.target.value !== "custom"
+})
+el("analysis-model").addEventListener("input", () => {
+  analysisModelTouched = true
+})
+el("analysis-form").addEventListener("submit", (event) => {
+  event.preventDefault()
+  runTrajectoryAnalysis(false)
+})
+el("analysis-dryrun-btn").addEventListener("click", () => runTrajectoryAnalysis(true))
+el("analysis-copy-btn").addEventListener("click", async () => {
+  if (!lastAnalysisText) return
+  try {
+    await navigator.clipboard.writeText(lastAnalysisText)
+    showToast("Analysis report copied to clipboard")
+  } catch {
+    showToast("Could not access clipboard", true)
+  }
+})
+
+setInterval(() => {
+  for (const countdown of document.querySelectorAll(".approval-countdown[data-expires]")) {
+    countdown.textContent = formatRemaining(Number(countdown.dataset.expires))
+  }
+}, 1000)
+
+connect()

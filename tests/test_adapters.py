@@ -1,0 +1,63 @@
+import importlib.util
+import io
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from guardian.protocol import legacy_request
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class AdapterTests(unittest.TestCase):
+    def test_hermes_is_thin_and_fails_closed(self):
+        adapter = load("hermes_guard_adapter", "adapters/hermes/__init__.py")
+        with patch.object(adapter, "evaluate", return_value={"decision": "allow"}) as evaluate:
+            self.assertIsNone(adapter.before_tool_call("terminal", {"command": "pwd"}, task_id="task1"))
+            payload = evaluate.call_args.args[1]
+            self.assertEqual(payload["tool_name"], "exec")
+            self.assertEqual(payload["session_id"], "task1")
+        with patch.object(adapter, "evaluate", return_value={"decision": "approval_required", "approval_id": "review"}):
+            self.assertEqual(adapter.before_tool_call("terminal", {})["action"], "block")
+        with patch.object(adapter, "evaluate", side_effect=OSError("unavailable")):
+            self.assertIn("failing closed", adapter.before_tool_call("terminal", {})["message"])
+
+    def test_hermes_outcomes_omit_result_content(self):
+        adapter = load("hermes_guard_observer", "adapters/hermes/__init__.py")
+        with patch.object(adapter, "event") as event:
+            adapter.post_tool_call("terminal", result="secret result", task_id="task1")
+            self.assertNotIn("secret result", str(event.call_args))
+            self.assertEqual(event.call_args.args[1], "tool.completed")
+
+    def test_python_hook_errors_emit_native_deny(self):
+        for name, path in [("claude_hook", "adapters/claude-code/guard_hook.py"), ("codex_hook", "adapters/codex/hooks/guard_hook.py")]:
+            adapter = load(name, path)
+            output = io.StringIO()
+            with patch.object(adapter.sys, "stdin", io.StringIO("[]")), patch.object(adapter.sys, "stdout", output):
+                self.assertEqual(adapter.main(), 0)
+            self.assertEqual(json.loads(output.getvalue())["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_claude_observer_failure_does_not_deny_completed_tool(self):
+        adapter = load("claude_observer", "adapters/claude-code/guard_hook.py")
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(adapter.sys, "stdin", io.StringIO('{"hook_event_name":"PostToolUse"}')), patch.object(adapter.sys, "stdout", output), patch.object(adapter.sys, "stderr", errors), patch.object(adapter, "guardian_event", side_effect=OSError("offline")):
+            self.assertEqual(adapter.main(), 0)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("telemetry unavailable", errors.getvalue())
+
+    def test_patch_paths_are_carried_into_guardian(self):
+        request = legacy_request({"tool_name": "apply_patch", "arguments": {"patch": "*** Delete File: /etc/passwd"}})
+        self.assertEqual(request["action"]["arguments"]["path"], ["/etc/passwd"])
+
+
+if __name__ == "__main__":
+    unittest.main()

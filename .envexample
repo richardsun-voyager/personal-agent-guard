@@ -1,0 +1,7 @@
+# Copy this file to .env and set your Ollama Cloud API key.
+# Do not commit your real .env file.
+OLLAMA_API_KEY=your_ollama_cloud_api_key_here
+
+# Optional settings (defaults shown):
+OLLAMA_MODEL=glm-5.3-flash
+OLLAMA_BASE_URL=https://ollama.com
