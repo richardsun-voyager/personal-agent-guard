@@ -10,7 +10,7 @@ A local, zero-dependency desktop security console and policy guardrail for AI co
 - **Live UI Controls (No TOML Editing)**: Switch between **Normal**, **Read-Only**, and **Pause All** modes, **+ Protect Folder** (with automatic Claude Code / Codex / OpenCode hook installation), and manage **Trusted HTTPS Domains** directly in the console with instant hot-reload.
 - **Trajectory Safety Analysis**: Analyze redacted 24-hour agent trajectories with Ollama Cloud (`glm-5.3-flash` default) from the **Trajectory Analysis** tab or CLI (`python3 -m guardian.trajectory_analysis`).
 
-## Quick Start (Linux & macOS, Python 3.11+)
+## Quick Start (Linux & macOS, Python 3.9+ — works with system Python)
 
 ### Option A — Install as a Desktop App (Recommended)
 

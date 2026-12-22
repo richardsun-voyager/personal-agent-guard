@@ -76,10 +76,6 @@ class DeepSeekHarnessAdapterTests(unittest.TestCase):
 
 class EasySetupAndManagerTests(unittest.TestCase):
     def setUp(self):
-        try:
-            import tomllib  # noqa: F401
-        except ModuleNotFoundError:
-            self.skipTest("Python 3.11+ tomllib required")
         self.setup_agent = _load("guardian_setup_agent", "scripts/setup_agent.py")
         self.manage = _load("guardian_manage", "scripts/manage.py")
         self.temp = tempfile.TemporaryDirectory()
@@ -93,7 +89,7 @@ class EasySetupAndManagerTests(unittest.TestCase):
         self.config = self.base / "guardian.local.toml"
 
     def test_ensure_project_and_client_creates_and_updates_safely(self):
-        import tomllib
+        from guardian import toml_compat as tomllib
 
         data, changed, ids = self.setup_agent.ensure_project_and_client(self.config, [self.project], "opencode")
         self.assertTrue(changed)

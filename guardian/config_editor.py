@@ -9,7 +9,8 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
-import tomllib
+
+from . import toml_compat as tomllib
 
 
 def _atomic_write_private(path: Path, text: str) -> None:

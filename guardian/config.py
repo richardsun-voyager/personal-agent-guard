@@ -1,11 +1,12 @@
-"""Trusted configuration and per-client credentials (Python 3.11+)."""
+"""Trusted configuration and per-client credentials (Python 3.9+)."""
 
 import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
-import tomllib
+
+from . import toml_compat as tomllib
 
 
 def private_directory(path):

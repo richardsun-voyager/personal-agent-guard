@@ -11,9 +11,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
 from unittest.mock import patch
+
+from guardian import toml_compat as tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]

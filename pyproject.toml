@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "personal-agent-guardian-app"
 version = "0.3.0"
 description = "Desktop-friendly local policy, live approval, and monitoring app for AI agent tools"
-requires-python = ">=3.11"
+requires-python = ">=3.9"
 dependencies = []
 
 [project.scripts]

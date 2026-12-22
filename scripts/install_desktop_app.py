@@ -66,8 +66,11 @@ def sync_app_files(src: Path, dst: Path) -> None:
 def ensure_venv(install_root: Path) -> Path:
     py = install_root / ".venv/bin/python"
     if not py.exists():
-        venv.EnvBuilder(with_pip=False).create(install_root / ".venv")
-    subprocess.run([str(py), "-c", "import sys, tomllib; assert sys.version_info >= (3, 11)"], check=True)
+        try:
+            venv.EnvBuilder(with_pip=False).create(install_root / ".venv")
+        except (OSError, subprocess.SubprocessError):
+            py = Path(sys.executable)
+    subprocess.run([str(py), "-c", "import sys; assert sys.version_info >= (3, 9)"], check=True)
     return py
 
 

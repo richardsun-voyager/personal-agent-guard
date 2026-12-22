@@ -23,11 +23,13 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tomllib
 import venv
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from guardian import toml_compat as tomllib
 
 AGENT_ALIASES = {
     "claude": "claude-code",
@@ -175,9 +177,10 @@ def ensure_runtime(config_file: Path) -> tuple[Path, Path]:
         print("Creating Guardian's private Python environment (offline, no downloads)...")
         try:
             venv.EnvBuilder(with_pip=False).create(ROOT / ".venv")
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise ValueError("Could not create .venv. Install python3-venv and retry.") from exc
-    subprocess.run([str(python), "-c", "import sys, tomllib; assert sys.version_info >= (3, 11)"], check=True)
+        except (OSError, subprocess.SubprocessError):
+            print("Note: python3-venv is not installed; using your current Python directly (no pip packages needed).")
+            python = Path(sys.executable)
+    subprocess.run([str(python), "-c", "import sys; assert sys.version_info >= (3, 9)"], check=True)
     subprocess.run([str(python), "-m", "guardian", "--config", str(config_file), "--check"], cwd=ROOT, check=True)
 
     runner = ROOT / "run-guardian.sh"

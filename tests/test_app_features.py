@@ -24,11 +24,6 @@ class NoRedirect(HTTPRedirectHandler):
 
 class AppFeaturesTests(unittest.TestCase):
     def setUp(self):
-        try:
-            import tomllib  # noqa: F401
-        except ModuleNotFoundError:
-            self.skipTest("Python 3.11+ tomllib required")
-
         os.environ["GUARDIAN_DISABLE_NOTIFICATIONS"] = "1"
         from guardian.config import Configuration
         from guardian.core import Guardian
@@ -298,6 +293,50 @@ class AppFeaturesTests(unittest.TestCase):
         self.assertTrue(mac_entries["executable"].is_file())
         plist = plistlib.loads(mac_entries["plist"].read_bytes())
         self.assertEqual(plist["CFBundleName"], "Personal AI Guardian")
+
+    def test_toml_fallback_parser_matches_guardian_configs(self):
+        from guardian.toml_compat import TOMLDecodeError, loads, parse_toml_fallback
+
+        sample = '''
+# Comment line
+state_dir = "~/.local/state/agent-guardian"
+retention_days = 30
+
+[projects.my_app]
+root = "/tmp/project with \\"quotes\\" and spaces"
+
+[profiles.default]
+trusted_destinations = [
+    "docs.example.com",
+    "api.example.org", # trailing comment
+]
+approval_threshold = 4
+block_threshold = 8
+
+[[profiles.default.rules]]
+id = "review-push"
+kind = "shell"
+pattern = "git push"
+effect = "approval_required"
+
+[[profiles.default.rules]]
+id = "block-reset"
+kind = "shell"
+pattern = 'git reset --hard'
+effect = "block"
+
+[clients.claude-code]
+profile = "default"
+projects = ["my_app"]
+'''
+        parsed = parse_toml_fallback(sample)
+        self.assertEqual(parsed, loads(sample))
+        self.assertEqual(parsed["projects"]["my_app"]["root"], '/tmp/project with "quotes" and spaces')
+        self.assertEqual(parsed["profiles"]["default"]["trusted_destinations"], ["docs.example.com", "api.example.org"])
+        self.assertEqual(len(parsed["profiles"]["default"]["rules"]), 2)
+        self.assertEqual(parsed["profiles"]["default"]["rules"][1]["pattern"], "git reset --hard")
+        with self.assertRaises(TOMLDecodeError):
+            parse_toml_fallback("not a valid assignment")
 
 
 if __name__ == "__main__":

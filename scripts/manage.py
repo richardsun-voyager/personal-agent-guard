@@ -12,13 +12,16 @@ import signal
 import subprocess
 import sys
 import time
-import tomllib
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 import webbrowser
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from guardian import toml_compat as tomllib
+
 DEFAULT_PORT = 8765
 
 

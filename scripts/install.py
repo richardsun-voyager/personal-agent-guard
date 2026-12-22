@@ -12,11 +12,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 import venv
 
-
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from guardian import toml_compat as tomllib
+
 CLIENTS = ("claude-code", "codex", "openclaw", "hermes", "opencode")
 
 
@@ -216,8 +218,8 @@ def main():
     args = parser.parse_args()
     if sys.platform not in {"linux", "darwin"}:
         parser.error("This installer supports Linux and macOS. On Windows, use a Linux checkout inside WSL.")
-    if sys.version_info < (3, 11):
-        parser.error("Python 3.11 or newer is required")
+    if sys.version_info < (3, 9):
+        parser.error("Python 3.9 or newer is required")
     if os.geteuid() == 0:
         parser.error("Run as your normal user, without sudo")
     if any(c in str(ROOT) for c in "\n\r\0"):
@@ -239,9 +241,10 @@ def main():
         print("Creating a private Python environment (no package downloads)...")
         try:
             venv.EnvBuilder(with_pip=False).create(ROOT / ".venv")
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise ValueError("Could not create .venv. Install your Python's venv support, then retry.") from exc
-    subprocess.run([str(python), "-c", "import sys, tomllib; assert sys.version_info >= (3, 11)"], check=True)
+        except (OSError, subprocess.SubprocessError):
+            print("Note: python3-venv is not installed; using your current Python directly (no pip packages needed).")
+            python = Path(sys.executable)
+    subprocess.run([str(python), "-c", "import sys; assert sys.version_info >= (3, 9)"], check=True)
     subprocess.run([str(python), "-m", "guardian", "--config", str(config), "--check"], cwd=ROOT, check=True)
     runner = ROOT / "run-guardian.sh"
     write_private(runner, "#!/usr/bin/env bash\nset -euo pipefail\ncd -- " + shlex.quote(str(ROOT)) +
