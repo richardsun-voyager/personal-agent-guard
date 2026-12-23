@@ -12,6 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from guardian.client import evaluate as guardian_evaluate, event as guardian_event
+from guardian.prompt_injection import scan_untrusted_text
 
 TOOL_NAMES = {
     "Bash": "exec",
@@ -95,8 +96,23 @@ def main() -> int:
         if hook != "PreToolUse":
             event_types = {"SessionStart": "session.started", "SessionEnd": "session.ended", "PostToolUse": "tool.completed", "PostToolUseFailure": "tool.failed"}
             if hook in event_types:
+                extra: dict[str, Any] = {}
+                if hook in {"PostToolUse", "PostToolUseFailure"} and event.get("tool_response") is not None:
+                    scan = scan_untrusted_text(event.get("tool_response"))
+                    if scan["injection_suspected"] or scan["sensitive_detected"]:
+                        extra["taint_signals"] = {
+                            "injection_signals": scan["injection_signals"],
+                            "sensitive_labels": scan["sensitive_labels"],
+                        }
                 try:
-                    guardian_event("codex", event_types[hook], session_id=event.get("session_id"), tool_call_id=event.get("tool_use_id"), native_tool_name=event.get("tool_name"))
+                    guardian_event(
+                        "codex",
+                        event_types[hook],
+                        session_id=event.get("session_id"),
+                        tool_call_id=event.get("tool_use_id"),
+                        native_tool_name=event.get("tool_name"),
+                        **extra,
+                    )
                 except Exception as exc:
                     print(f"Guardian telemetry unavailable: {exc}", file=sys.stderr)
             return 0

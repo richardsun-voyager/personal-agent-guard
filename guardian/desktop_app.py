@@ -62,8 +62,16 @@ def format_action_summary(approval: dict) -> tuple[str, str]:
     headline = f"{approval.get('client', 'agent')} · {tool}"
     if target:
         headline += f" — {str(target).splitlines()[0][:80]}"
-    preview = args.get("command") or args.get("content") or args.get("patch") or args.get("url") or body.get("reason", "")
-    return headline, str(preview)[:600]
+    prefix_lines: list[str] = []
+    taint = body.get("taint") or {}
+    if taint.get("warnings"):
+        prefix_lines.append("⚠ PROMPT-INJECTION / TAINT: " + " | ".join(str(w) for w in taint["warnings"][:2]))
+    static_info = body.get("static_analysis") or {}
+    if static_info.get("badges"):
+        prefix_lines.append("⚠ CAPABILITY SIGNALS: [" + ", ".join(str(b) for b in static_info["badges"][:4]) + "]")
+    raw_preview = args.get("command") or args.get("content") or args.get("patch") or args.get("url") or body.get("reason", "")
+    preview = ("\n".join(prefix_lines) + "\n\n" + str(raw_preview)) if prefix_lines else str(raw_preview)
+    return headline, preview[:800]
 
 
 def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None) -> int:

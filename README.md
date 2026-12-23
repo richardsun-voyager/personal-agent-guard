@@ -4,6 +4,8 @@ A local, zero-dependency desktop security console and policy guardrail for AI co
 
 ## Key Features
 
+- **Deterministic Prompt-Injection & Session Taint Defense (Zero LLM)**: Tracks session taint (`untrusted_input`, `sensitive_data`, `injection_suspected`) in SQLite to stop "Lethal Trifecta" exfiltration chains, blocks high-entropy/oversized outbound URL exfiltration, scans tool outputs ephemerally in memory during `PostToolUse` without storing raw outputs, and auto-pauses runaway/hijacked sessions via a rapid-block circuit breaker (resettable in the console).
+- **Layer-1 Static & AST Capability Analysis (Zero LLM)**: Uses Python's stdlib `ast` plus JS/TS, shell, and supply-chain analyzers to inspect code edits (`write_file`, `edit`, `apply_patch`) and workspace scripts (`python3`, `node`, `bash`) before execution, surfacing plain-English capability badges directly on approval cards.
 - **Live Wait-for-Approval + Desktop Notifications**: Installed hooks pause up to 90 seconds while Guardian sends a native OS alert and shows the action preview in the desktop app and web console. Click **Approve & Resume** to continue seamlessly—no manual retry needed.
 - **One-Click Console Unlock**: Launching the web console via the desktop app or `bash start.sh` uses a 60-second single-use unlock ticket (`HttpOnly; SameSite=Strict` session cookie) instead of pasting a token.
 - **Fixed-Location Desktop App**: `bash install-app.sh` installs Guardian into `~/.local/share/agent-guardian-app` (Linux app menu) or `~/Applications/Personal AI Guardian.app` (macOS) so moving or deleting your Downloads folder never breaks agent hooks.
@@ -55,6 +57,23 @@ bash install-app.sh --launch
    ```bash
    .venv/bin/python -m guardian.trajectory_analysis --period 24h
    ```
+
+## Safety Dimension Coverage
+
+| Safety Dimension | Coverage Today | Summary |
+| --- | --- | --- |
+| **Filesystem / Workspace Confinement** | **Strong** | Hard-blocks `cwd`, file arguments, shell operands, redirections, and symlinks escaping the granted project folder. |
+| **Destructive & Privileged Commands** | **Strong** | Hard-blocks `rm`, `sudo`, `chmod`, `chown`, `dd`, `mkfs`, `docker`, `ssh`, `scp`, `rsync`, `git clean`, and `find -delete`, including across pipes, wrappers, and absolute paths. |
+| **Human-in-the-Loop Governance** | **Strong** | Live wait-for-approval with exact single-use argument binding, non-redacted action previews, capability badges, taint warnings, desktop notifications, and instant Normal / Read-Only / Pause All modes. |
+| **Secret / Credential Protection** | **Good** | Flags `.env`, `.ssh`, key/cert files, and 32 KiB credential-pattern matches for approval on local reads, hard-blocks them on outbound network calls, flags hardcoded secrets in newly written code, and detects leaked secrets ephemerally on `PostToolUse`. |
+| **Outbound Network & SSRF (Tool-Level)** | **Good** | Enforces HTTPS domain allowlists, blocks known webhook/exfil sinks and loopback/private/obfuscated IPs, blocks covert high-entropy URL exfiltration in tainted sessions, and requires approval for writes (`POST`/`PUT`/`DELETE`) or untrusted hosts *(does not stop DNS rebinding, 30x redirects, or sockets inside approved scripts)*. |
+| **Prompt Injection & Multi-Step Chains** | **Good (Deterministic)** | Real-time session taint tracking ("Lethal Trifecta"), ephemeral `PostToolUse` detection of invisible Unicode / instruction overrides / hidden HTML comments / encoded commands, capability-pivot warnings, and an active rapid-block circuit breaker *(no ML/LLM classifier on subtle natural-language injections yet)*. |
+| **Semantic Code & Content Safety** | **Partial (Layer-1 Static & AST)** | Deterministic Python AST, JS/TS, shell, and supply-chain hook analysis surfaces capability badges (exfiltration combos, obfuscated `eval`/`exec`, subprocesses, reverse shells, `package.json` install hooks, TLS bypasses) before approval *(does not detect subtle business-logic bugs or evaluate model reasoning/text outputs)*. |
+| **Audit & Post-Hoc Trajectory Review** | **Good** | Retains 30 days of redacted tool-call/decision telemetry in local SQLite with optional LLM-based trajectory safety analysis. |
+| **Self-Tamper Resistance** | **Partial** | Hard-blocks native writes to `.codex/`, `.claude/`, `.opencode/`, `.cursor/`, `.git/hooks`, `.git/config`, `AGENTS.md`, `CLAUDE.md`, `.mcp.json`, and `.envrc`, and flags Guardian state/token references; same-user approved scripts still rely on OS sandboxing for token isolation. |
+| **Runtime Containment of Approved Scripts** | **Relies on Agent OS Sandbox** | Pre-execution policy and static analysis gate—does not confine runtime behavior inside approved `python3`/`node` scripts; keep native OS sandboxes (e.g. Codex `bubblewrap`/Landlock) enabled. |
+
+For detailed methodology and architecture notes on the deterministic prompt-injection and Layer-1 static analysis modules, see [deterministic_prompt_injection_and_static_analysis.md](../analysis/deterministic_prompt_injection_and_static_analysis.md).
 
 ## Folder Layout
 

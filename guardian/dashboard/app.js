@@ -220,6 +220,61 @@ function renderUrgentBanner(data) {
   banner.replaceChildren(textWrap, btn)
 }
 
+function renderSecurityAlerts(data) {
+  const wrap = el("security-alerts")
+  if (!wrap) return
+  const sessions = (data.tainted_sessions || []).filter((item) => {
+    const st = item.state || {}
+    return st.circuit_breaker_tripped || st.injection_suspected || (st.untrusted_input && st.sensitive_data)
+  })
+  if (!sessions.length) {
+    wrap.hidden = true
+    wrap.replaceChildren()
+    return
+  }
+  wrap.hidden = false
+  wrap.replaceChildren(
+    ...sessions.map((item) => {
+      const st = item.state || {}
+      const isBreaker = Boolean(st.circuit_breaker_tripped)
+      const isInjection = Boolean(st.injection_suspected)
+      const isTrifecta = Boolean(st.untrusted_input && st.sensitive_data)
+      const card = node("div", undefined, isBreaker || isInjection ? "alert-banner alert-banner-critical" : "alert-banner alert-banner-warn")
+      const textCol = node("div", undefined, "alert-banner-text")
+      const badges = node("div", undefined, "approval-badges")
+      if (isBreaker) badges.append(node("span", "CIRCUIT BREAKER", "decision-badge badge-block"))
+      if (isInjection) badges.append(node("span", "PROMPT INJECTION SIGNAL", "decision-badge badge-block"))
+      if (isTrifecta) badges.append(node("span", "LETHAL TRIFECTA", "decision-badge badge-review"))
+      badges.append(node("span", `${item.client} · session:${item.session.slice(0, 18)}`, "chip"))
+      textCol.append(badges)
+      const detailText = st.circuit_breaker_reason
+        || (st.injection_signals && st.injection_signals[0])
+        || "Session ingested external content and accessed sensitive local data; outbound and mutating actions are escalated."
+      textCol.append(node("span", detailText, "alert-banner-detail"))
+
+      const resetBtn = node("button", isBreaker ? "Reset Circuit Breaker" : "Clear Session Taint", "btn btn-ghost btn-sm")
+      resetBtn.type = "button"
+      resetBtn.addEventListener("click", async () => {
+        resetBtn.disabled = true
+        try {
+          await api("/v1/sessions/reset", {
+            client: item.client,
+            instance: item.instance,
+            session: item.session,
+          })
+          showToast(`Cleared session safety state for ${item.session.slice(0, 18)}`)
+          render(await api("/v1/status"))
+        } catch (error) {
+          showToast(error.message, true)
+          resetBtn.disabled = false
+        }
+      })
+      card.append(textCol, resetBtn)
+      return card
+    }),
+  )
+}
+
 function renderTelemetryChart(data) {
   const wrap = el("telemetry-chart")
   const buckets = data.stats?.hourly_24h || []
@@ -352,6 +407,20 @@ function buildEventRow(event) {
   if (decision?.session_risk_score > 0) {
     left.append(node("span", `denial-score:${decision.session_risk_score}`, "chip chip-risk"))
   }
+  const taintFlags = decision?.taint?.flags || []
+  if (taintFlags.includes("circuit_breaker_tripped")) {
+    left.append(node("span", "CIRCUIT BREAKER", "chip chip-risk"))
+  }
+  if (taintFlags.includes("injection_suspected") || event.kind === "security.prompt_injection_detected") {
+    left.append(node("span", "PROMPT INJECTION", "chip chip-risk"))
+  } else if (taintFlags.includes("lethal_trifecta")) {
+    left.append(node("span", "LETHAL TRIFECTA", "chip chip-warn"))
+  }
+  const staticBadges = decision?.static_analysis?.badges || []
+  for (const badge of staticBadges.slice(0, 2)) {
+    const sev = decision?.static_analysis?.max_severity
+    left.append(node("span", badge, sev === "critical" ? "chip chip-risk" : "chip chip-warn"))
+  }
 
   const headline = summarizeAction(event.body?.action) || event.body?.native_tool_name || event.kind
   left.append(node("span", headline, "action-headline"))
@@ -477,6 +546,41 @@ function renderApprovals(data) {
         if (pathVal) metaRow.append(node("span", `path: ${Array.isArray(pathVal) ? pathVal.join(", ") : pathVal}`, "chip"))
         if (cwdVal) metaRow.append(node("span", `cwd: ${cwdVal}`, "chip"))
         card.append(metaRow)
+      }
+
+      const taintInfo = approval.body?.taint
+      if (taintInfo && ((taintInfo.warnings && taintInfo.warnings.length) || (taintInfo.flags && taintInfo.flags.length))) {
+        const taintBox = node("div", undefined, "signal-box signal-box-critical")
+        taintBox.append(node("div", "Prompt-Injection & Session Taint Warning", "signal-box-title"))
+        const flagRow = node("div", undefined, "approval-badges")
+        for (const flag of taintInfo.flags || []) {
+          flagRow.append(node("span", flag.replace(/_/g, " ").toUpperCase(), "decision-badge badge-block"))
+        }
+        if (flagRow.childElementCount) taintBox.append(flagRow)
+        for (const warn of taintInfo.warnings || []) {
+          taintBox.append(node("div", warn, "signal-detail"))
+        }
+        for (const sig of (taintInfo.injection_signals || []).slice(0, 3)) {
+          taintBox.append(node("div", `Signal: ${sig}`, "signal-detail"))
+        }
+        card.append(taintBox)
+      }
+
+      const staticInfo = approval.body?.static_analysis
+      if (staticInfo && Array.isArray(staticInfo.findings) && staticInfo.findings.length) {
+        const sev = staticInfo.max_severity || "medium"
+        const capBox = node("div", undefined, sev === "critical" ? "signal-box signal-box-critical" : "signal-box signal-box-warn")
+        capBox.append(node("div", `Static & AST Capability Signals (${staticInfo.summary || staticInfo.findings.length})`, "signal-box-title"))
+        const badgeRow = node("div", undefined, "approval-badges")
+        for (const finding of staticInfo.findings) {
+          const cls = finding.severity === "critical" ? "badge-block" : finding.severity === "high" ? "badge-review" : "badge-neutral"
+          badgeRow.append(node("span", finding.badge, `decision-badge ${cls}`))
+        }
+        capBox.append(badgeRow)
+        for (const finding of staticInfo.findings.slice(0, 4)) {
+          capBox.append(node("div", `• ${finding.detail}`, "signal-detail"))
+        }
+        card.append(capBox)
       }
 
       if (preview) {
@@ -706,6 +810,7 @@ function render(data) {
 
   renderKpis(data)
   renderUrgentBanner(data)
+  renderSecurityAlerts(data)
   renderTelemetryChart(data)
   renderClientBreakdown(data)
   renderEvents()

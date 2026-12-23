@@ -70,6 +70,9 @@ class Store:
                 id TEXT PRIMARY KEY, client TEXT, instance TEXT, session TEXT,
                 fingerprint TEXT, version TEXT, expires REAL, status TEXT, body TEXT);
             CREATE INDEX IF NOT EXISTS approvals_match ON approvals(client,instance,session,fingerprint,version,status);
+            CREATE TABLE IF NOT EXISTS session_taint (
+                client TEXT, instance TEXT, session TEXT, state TEXT, updated REAL,
+                PRIMARY KEY(client, instance, session));
         """)
         self.retention_days = retention_days
         self.prune()
@@ -83,7 +86,55 @@ class Store:
         self.db.execute("UPDATE approvals SET status='expired' WHERE expires < ? AND status IN ('pending','approved')", (time.time(),))
         self.db.execute("DELETE FROM approvals WHERE expires < ?", (cutoff,))
         self.db.execute("DELETE FROM instances WHERE seen < ?", (cutoff,))
+        self.db.execute("DELETE FROM session_taint WHERE updated < ?", (cutoff,))
         self.db.commit()
+
+    def get_taint(self, client, instance, session):
+        if not session:
+            return None
+        row = self.db.execute(
+            "SELECT state FROM session_taint WHERE client=? AND instance=? AND session=?",
+            (client, instance, session),
+        ).fetchone()
+        return json.loads(row["state"]) if row else None
+
+    def save_taint(self, client, instance, session, state):
+        if not session:
+            return
+        updated = float(state.get("updated") or time.time())
+        self.db.execute(
+            "INSERT OR REPLACE INTO session_taint VALUES (?,?,?,?,?)",
+            (client, instance, session, json.dumps(state), updated),
+        )
+
+    def clear_taint(self, client, instance, session):
+        return self.db.execute(
+            "DELETE FROM session_taint WHERE client=? AND instance=? AND session=?",
+            (client, instance, session),
+        ).rowcount
+
+    def list_tainted_sessions(self):
+        rows = self.db.execute(
+            "SELECT client, instance, session, state, updated FROM session_taint ORDER BY updated DESC LIMIT 50"
+        ).fetchall()
+        items = []
+        for row in rows:
+            st = json.loads(row["state"])
+            if (
+                st.get("circuit_breaker_tripped")
+                or st.get("injection_suspected")
+                or (st.get("untrusted_input") and st.get("sensitive_data"))
+                or st.get("untrusted_input")
+                or st.get("sensitive_data")
+            ):
+                items.append({
+                    "client": row["client"],
+                    "instance": row["instance"],
+                    "session": row["session"],
+                    "updated": row["updated"],
+                    "state": st,
+                })
+        return items
 
     def event(self, client, payload, kind=None):
         event_id = f"{client}:{payload.get('event_id') or uuid.uuid4().hex}"

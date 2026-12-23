@@ -11,6 +11,15 @@ from pathlib import Path
 from .config import Configuration
 from .notify import send_notification
 from .policy import PolicyEngine
+from .prompt_injection import (
+    apply_post_tool_signals,
+    evaluate_taint_escalation,
+    is_sensitive_read_decision,
+    is_untrusted_source_action,
+    normalize_taint_state,
+    record_block_and_check_breaker,
+)
+from .static_analysis import SEVERITY_ORDER, analyze_action
 from .storage import Store, redact, redact_for_approval
 
 
@@ -20,7 +29,11 @@ GUARD_MODES = {"normal", "read_only", "paused"}
 
 
 ACTION_TOOLS = {"shell": "exec", "file.read": "read_file", "file.write": "write_file", "file.search": "search", "network": "http_request"}
-EVENTS = {"session.started", "session.ended", "tool.started", "tool.completed", "tool.failed", "permission.resolved", "adapter.error", "approval.requested", "approval.resolved"}
+EVENTS = {
+    "session.started", "session.ended", "tool.started", "tool.completed", "tool.failed",
+    "permission.resolved", "adapter.error", "approval.requested", "approval.resolved",
+    "security.prompt_injection_detected", "session.circuit_breaker_reset",
+}
 
 
 class Guardian:
@@ -118,7 +131,33 @@ class Guardian:
             project = self.project(client, payload)
             profile = self.config.clients[client].get("profile", "default")
             version = self.config.version(profile, project)
-            scope = json.dumps([client, payload["instance_id"], payload.get("session_id"), project, version])
+            session_id = payload.get("session_id")
+            taint_state = (
+                normalize_taint_state(self.store.get_taint(client, payload["instance_id"], session_id))
+                if session_id
+                else None
+            )
+            if taint_state is not None and taint_state.get("circuit_breaker_tripped"):
+                result = {
+                    "decision": "block",
+                    "risk": "critical",
+                    "reason": taint_state.get("circuit_breaker_reason")
+                    or "Session auto-paused by circuit breaker; reset session in Guardian console",
+                    "decision_id": uuid.uuid4().hex,
+                    "policy_version": version,
+                    "matched_rules": ["taint.circuit_breaker"],
+                    "project_id": project,
+                    "taint": {
+                        "flags": ["circuit_breaker_tripped"],
+                        "warnings": [taint_state.get("circuit_breaker_reason") or "Session circuit breaker active"],
+                        "untrusted_sources": taint_state.get("untrusted_sources", []),
+                        "sensitive_sources": taint_state.get("sensitive_sources", []),
+                        "injection_signals": taint_state.get("injection_signals", []),
+                    },
+                }
+                self.store.event(client, {**payload, "decision": result}, "guard.decided")
+                return result
+            scope = json.dumps([client, payload["instance_id"], session_id, project, version])
             # Bind authorization to the operation as well as its full input.
             canonical = {"kind": action["kind"], "arguments": action["arguments"],
                          "native_tool_name": action.get("native_tool_name")}
@@ -172,6 +211,37 @@ class Guardian:
                     rules.append(rule["id"])
                     if result["decision"] != "block":
                         result = {"decision": rule["effect"], "reason": f"Matched rule {rule['id']}", "risk": "high"}
+            sensitive_source = is_sensitive_read_decision(action, result)
+
+            # Layer 1: Deterministic static & AST capability analysis (zero LLM).
+            static_result = analyze_action(action, workspace=engine.WORKSPACE, base_cwd=engine.BASE_CWD)
+            if static_result["findings"]:
+                for finding in static_result["findings"]:
+                    rules.append(f"static.{finding['id']}")
+                if result["decision"] == "allow" and static_result["max_severity"] == "critical":
+                    result = {
+                        "decision": "approval_required",
+                        "risk": "critical",
+                        "reason": f"Static capability analysis flagged critical signal: {static_result['badges'][0]}",
+                    }
+                elif result["decision"] == "approval_required":
+                    cur_rank = SEVERITY_ORDER.get(str(result.get("risk", "medium")), 1)
+                    if SEVERITY_ORDER.get(static_result["max_severity"], 0) > cur_rank:
+                        result["risk"] = static_result["max_severity"]
+
+            # Stateful prompt-injection & Lethal Trifecta taint escalation.
+            taint_summary = None
+            if taint_state is not None:
+                destinations = engine.extract_destinations(action["arguments"])
+                if action["kind"] == "shell":
+                    cmd_text = str(action["arguments"].get("command") or action["arguments"].get("cmd") or "")
+                    for tok in re.findall(r"https?://[^\s'\"<>]+", cmd_text):
+                        if tok not in destinations:
+                            destinations.append(tok)
+                result, taint_rules, taint_summary = evaluate_taint_escalation(
+                    taint_state, action, result, destinations=destinations
+                )
+                rules.extend(taint_rules)
             if approval_id:
                 # An exact retry does not accrue trajectory risk twice.
                 if previous and result["decision"] != "block":
@@ -213,14 +283,50 @@ class Guardian:
                     else:
                         approval_id = uuid.uuid4().hex
                         result["approval_id"] = approval_id
+                        approval_body = redact_for_approval({"request": payload, "reason": result["reason"]})
+                        if static_result["findings"]:
+                            approval_body["static_analysis"] = static_result
+                        if taint_summary and (taint_summary.get("warnings") or taint_summary.get("flags")):
+                            approval_body["taint"] = taint_summary
                         self.store.db.execute("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?,?)", (
                             approval_id, client, payload["instance_id"], payload.get("session_id"), fingerprint,
-                            version, time.time() + 300, "pending", json.dumps(redact_for_approval({"request": payload, "reason": result["reason"]})),
+                            version, time.time() + 300, "pending", json.dumps(approval_body),
                         ))
+                        notify_detail = f"{action.get('native_tool_name') or action['kind']}: {result['reason']}"
+                        if static_result["badges"]:
+                            notify_detail += f" [{' | '.join(static_result['badges'][:2])}]"
                         notify_payload = (
                             f"Guardian Approval Needed ({client})",
-                            f"{action.get('native_tool_name') or action['kind']}: {result['reason']}",
+                            notify_detail,
                         )
+            if static_result["findings"]:
+                result["static_analysis"] = static_result
+            if taint_summary and (taint_summary.get("warnings") or taint_summary.get("flags")):
+                result["taint"] = taint_summary
+
+            # Persist updated session taint & circuit breaker state.
+            if taint_state is not None:
+                if result["decision"] == "block" and not using_approval and self.mode == "normal":
+                    if record_block_and_check_breaker(taint_state, fingerprint):
+                        rules.append("taint.circuit_breaker_tripped")
+                        notify_payload = (
+                            f"Guardian Circuit Breaker Tripped ({client})",
+                            taint_state["circuit_breaker_reason"],
+                        )
+                elif result["decision"] == "allow":
+                    if action["kind"] not in taint_state["seen_kinds"]:
+                        taint_state["seen_kinds"].append(action["kind"])
+                    untrusted_src = is_untrusted_source_action(action)
+                    if untrusted_src:
+                        taint_state["untrusted_input"] = True
+                        if untrusted_src not in taint_state["untrusted_sources"]:
+                            taint_state["untrusted_sources"].append(untrusted_src)
+                    if sensitive_source:
+                        taint_state["sensitive_data"] = True
+                        if sensitive_source not in taint_state["sensitive_sources"]:
+                            taint_state["sensitive_sources"].append(sensitive_source)
+                    taint_state["updated"] = time.time()
+                self.store.save_taint(client, payload["instance_id"], session_id, taint_state)
             result.update(decision_id=uuid.uuid4().hex, policy_version=version, matched_rules=rules, project_id=project)
             # Do not cache a one-use approval's allow verdict for replay.
             if not using_approval:
@@ -278,13 +384,65 @@ class Guardian:
 
     def ingest(self, client, payload, register=False):
         self.validate(payload)
+        notify_payload = None
         with self.lock, self.store.db:
             self.touch(client, payload)
             if not register:
                 if payload.get("event_type") not in EVENTS:
                     raise ValueError("Unknown event_type")
                 self.store.event(client, payload)
-            return {"ok": True}
+                session_id = payload.get("session_id")
+                taint_signals = payload.get("taint_signals")
+                if session_id and isinstance(taint_signals, dict) and payload.get("event_type") in {"tool.completed", "tool.failed"}:
+                    taint_state = normalize_taint_state(
+                        self.store.get_taint(client, payload["instance_id"], session_id)
+                    )
+                    outcome = apply_post_tool_signals(
+                        taint_state,
+                        taint_signals,
+                        native_tool_name=payload.get("native_tool_name"),
+                    )
+                    if outcome["changed"]:
+                        self.store.save_taint(client, payload["instance_id"], session_id, taint_state)
+                    if outcome["newly_suspected"]:
+                        signals_list = taint_state.get("injection_signals", [])
+                        self.store.event(
+                            client,
+                            {
+                                "schema_version": 1,
+                                "instance_id": payload["instance_id"],
+                                "session_id": session_id,
+                                "event_type": "security.prompt_injection_detected",
+                                "native_tool_name": payload.get("native_tool_name"),
+                                "injection_signals": signals_list,
+                            },
+                            "security.prompt_injection_detected",
+                        )
+                        notify_payload = (
+                            f"Prompt Injection Signal ({client})",
+                            signals_list[0] if signals_list else "Suspicious prompt-injection artifact detected in tool output",
+                        )
+        if notify_payload is not None:
+            send_notification(notify_payload[0], notify_payload[1], urgency="critical")
+        return {"ok": True}
+
+    def reset_session(self, client, instance_id, session_id):
+        if not all(isinstance(v, str) and 1 <= len(v) <= 200 for v in (client, instance_id, session_id)):
+            raise ValueError("client, instance_id, and session_id are required")
+        with self.lock, self.store.db:
+            cleared = self.store.clear_taint(client, instance_id, session_id)
+            self.store.event(
+                "dashboard",
+                {
+                    "event_type": "session.circuit_breaker_reset",
+                    "target_client": client,
+                    "target_instance": instance_id,
+                    "session_id": session_id,
+                    "cleared": bool(cleared),
+                },
+                "session.circuit_breaker_reset",
+            )
+            return {"ok": True, "cleared": bool(cleared)}
 
     def resolve(self, approval_id, choice):
         if choice not in {"approved", "rejected"}:
@@ -327,6 +485,7 @@ class Guardian:
                 "client_grants": {name: list(info.get("projects", [])) for name, info in self.config.clients.items()},
                 "instances": instances,
                 "approvals": approvals,
+                "tainted_sessions": self.store.list_tainted_sessions(),
                 "events": self.store.events(),
                 "stats": self.store.stats(),
                 "analysis": analysis_info,

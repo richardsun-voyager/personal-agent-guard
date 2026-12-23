@@ -182,6 +182,17 @@ def handler_for(guardian):
                     if identity != "@admin":
                         return self.send(403, {"error": "Dashboard authorization required"})
                     return self.send(200, guardian.set_mode(payload.get("mode")))
+                if self.path == "/v1/sessions/reset":
+                    if identity != "@admin":
+                        return self.send(403, {"error": "Dashboard authorization required"})
+                    return self.send(
+                        200,
+                        guardian.reset_session(
+                            payload.get("client"),
+                            payload.get("instance") or payload.get("instance_id"),
+                            payload.get("session") or payload.get("session_id"),
+                        ),
+                    )
                 if self.path == "/v1/config/projects":
                     if identity != "@admin":
                         return self.send(403, {"error": "Dashboard authorization required"})

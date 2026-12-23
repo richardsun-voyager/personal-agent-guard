@@ -9,6 +9,7 @@ from typing import Any
 # installed in the same Python environment as Hermes (see README).
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from guardian.client import evaluate, event
+from guardian.prompt_injection import scan_untrusted_text
 
 TOOL_NAMES = {
     'terminal': 'exec', 'bash': 'exec', 'shell': 'exec',
@@ -48,10 +49,18 @@ def observe(kind, **fields):
 
 
 def post_tool_call(tool_name: str, args=None, result=None, task_id='', duration_ms=None, **kwargs):
+    extra: dict[str, Any] = {}
+    if result is not None:
+        scan = scan_untrusted_text(result)
+        if scan['injection_suspected'] or scan['sensitive_detected']:
+            extra['taint_signals'] = {
+                'injection_signals': scan['injection_signals'],
+                'sensitive_labels': scan['sensitive_labels'],
+            }
     observe('tool.failed' if kwargs.get('error') else 'tool.completed',
             session_id=kwargs.get('session_id') or task_id or None,
             tool_call_id=kwargs.get('tool_call_id'), native_tool_name=tool_name,
-            duration_ms=duration_ms)
+            duration_ms=duration_ms, **extra)
 
 
 def pre_approval_request(command='', description='', session_key='', **kwargs):
