@@ -1022,7 +1022,7 @@ function renderAgentsAndPolicies(data) {
   const defaultTrusted = data.policies?.default?.trusted_destinations || []
   const domainsWrap = el("trusted-domains-view")
   if (!defaultTrusted.length) {
-    domainsWrap.replaceChildren(node("span", "No trusted domains allowlisted yet (all external HTTPS reads require approval).", "muted"))
+    domainsWrap.replaceChildren(node("span", "No trusted domains allowlisted yet (all external HTTPS downloads require approval).", "muted"))
   } else {
     domainsWrap.replaceChildren(
       ...defaultTrusted.map((domain) => {
@@ -1044,6 +1044,32 @@ function renderAgentsAndPolicies(data) {
         return pill
       }),
     )
+  }
+
+  const suggestedWrap = el("suggested-domains-view")
+  if (suggestedWrap) {
+    const suggestions = ["arxiv.org", "docs.python.org", "github.com", "openreview.net", "wikipedia.org"]
+      .filter((d) => !defaultTrusted.includes(d))
+    if (!suggestions.length) {
+      suggestedWrap.replaceChildren()
+    } else {
+      const chips = [node("span", "Quick add:", "muted")]
+      for (const domain of suggestions) {
+        const btn = node("button", `+ ${domain}`, "btn btn-ghost btn-sm")
+        btn.type = "button"
+        btn.addEventListener("click", async () => {
+          try {
+            await api("/v1/config/trusted-destinations", { profile: "default", add: domain })
+            showToast(`Added ${domain} to trusted domains`)
+            render(await api("/v1/status"))
+          } catch (error) {
+            showToast(error.message, true)
+          }
+        })
+        chips.push(btn)
+      }
+      suggestedWrap.replaceChildren(...chips)
+    }
   }
 
   const profileEntries = Object.entries(data.policies || {})

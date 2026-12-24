@@ -216,16 +216,17 @@
             <div class="panel-header">
               <div>
                 <h2>Trusted HTTPS Domains &amp; Profiles</h2>
-                <p class="muted">Manage allowlisted read-only HTTPS domains live (changes apply immediately).</p>
+                <p class="muted">GET-only HTTPS reads &amp; downloads (<code>curl</code>/<code>wget</code>/fetch) from these domains run automatically (subdomains included). Unknown domains still require review.</p>
               </div>
             </div>
             <form id="add-domain-form" class="inline-config-form">
               <div class="form-row">
-                <input id="new-trusted-domain" type="text" required placeholder="docs.example.com" aria-label="Trusted HTTPS domain">
+                <input id="new-trusted-domain" type="text" required placeholder="arxiv.org" aria-label="Trusted HTTPS domain">
                 <button type="submit" class="btn btn-primary btn-sm">+ Add Domain</button>
               </div>
             </form>
             <div id="trusted-domains-view" class="domain-chips"></div>
+            <div id="suggested-domains-view" class="domain-chips"></div>
             <div id="profiles-view" class="profile-list"></div>
           </article>
         </section>

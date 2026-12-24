@@ -70,7 +70,7 @@ def configuration(projects):
     names = [f"project_{index}" for index in range(1, len(projects) + 1)]
     for name, path in zip(names, projects):
         lines += [f"[projects.{name}]", f"root = {json.dumps(str(path), ensure_ascii=False)}", ""]
-    lines += ["[profiles.default]", "trusted_destinations = []", "approval_threshold = 4", "block_threshold = 8", ""]
+    lines += ["[profiles.default]", 'trusted_destinations = ["arxiv.org"]', "approval_threshold = 4", "block_threshold = 8", ""]
     for client in CLIENTS:
         lines += [f"[clients.{client}]", 'profile = "default"', f"projects = {json.dumps(names)}", ""]
     return "\n".join(lines)

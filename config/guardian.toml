@@ -6,7 +6,7 @@ retention_days = 30
 root = "/home/sxb/Documents/agent_guardrail"
 
 [profiles.default]
-trusted_destinations = []
+trusted_destinations = ["arxiv.org"]
 # Legacy score settings: approval requests do not accumulate risk or cause lockout.
 # approval_threshold is accepted for compatibility; block_threshold caps denial history.
 approval_threshold = 4

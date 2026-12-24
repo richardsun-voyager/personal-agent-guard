@@ -23,9 +23,14 @@ import re
 import shlex
 import time
 from typing import Any
+from urllib.parse import urlparse
+
+from .prompt_injection import detect_url_exfiltration
 
 
 PROTECTION_PRESETS = ("everyday", "balanced", "strict")
+DEFAULT_TRUSTED_DOMAINS = ("arxiv.org",)
+SUGGESTED_TRUSTED_DOMAINS = ("arxiv.org", "docs.python.org", "github.com", "openreview.net", "wikipedia.org")
 GRANT_SCOPES = ("once", "session_command", "project_edits_15m")
 SESSION_COMMAND_TTL_SECONDS = 1800.0
 PROJECT_EDITS_TTL_SECONDS = 900.0
@@ -42,10 +47,10 @@ PRESET_METADATA: dict[str, dict[str, str]] = {
     },
     "balanced": {
         "label": "Balanced",
-        "tagline": "Default safety: auto-allows safe reads/searches; asks before file edits, scripts, and external network.",
+        "tagline": "Default safety: auto-allows safe reads/searches and GET downloads from trusted domains; asks before edits, scripts, and unknown sites.",
         "warning": (
-            "Reads and read-only git/search commands inside protected folders run automatically. "
-            "All file edits, scripts, and external network calls pause for your review."
+            "Reads, read-only git/search commands, and GET-only HTTPS downloads from your Trusted Domains run automatically. "
+            "All file edits, scripts, and downloads from unknown domains pause for your review."
         ),
     },
     "strict": {
@@ -92,6 +97,213 @@ DISALLOWED_SCOPED_SHELL_HEADS = {
     "curl", "wget", "rm", "sudo", "su", "chmod", "chown", "ssh", "scp", "rsync",
     "docker", "sh", "bash", "zsh", "eval", "exec", "env", "nohup", "timeout", "xargs",
 }
+
+CURL_SAFE_BOOL_SHORT = set("sSLfiIOvG")
+CURL_SAFE_VALUE_SHORT = set("oXAmw")
+CURL_SAFE_BOOL_LONG = {
+    "--silent", "--show-error", "--location", "--fail", "--fail-with-body",
+    "--include", "--head", "--remote-name", "--verbose", "--get", "--compressed",
+    "--no-progress-meter", "--create-dirs", "--ipv4", "--ipv6", "--http1.1", "--http2",
+}
+CURL_SAFE_OUTPUT_FILE_FLAGS = {"-o", "--output"}
+CURL_SAFE_OUTPUT_DIR_FLAGS = {"--output-dir"}
+CURL_SAFE_METHOD_FLAGS = {"-X", "--request"}
+CURL_SAFE_META_VALUE_FLAGS = {
+    "-A", "--user-agent", "-m", "--max-time", "--connect-timeout",
+    "--retry", "--retry-delay", "--max-redirs", "--limit-rate", "-w", "--write-out",
+}
+
+WGET_SAFE_BOOL_SHORT = set("qvcN46")
+WGET_SAFE_VALUE_SHORT = set("OPUTt")
+WGET_SAFE_BOOL_LONG = {
+    "--quiet", "--no-verbose", "--verbose", "--continue", "--timestamping",
+    "--no-clobber", "--content-disposition", "--trust-server-names",
+    "--inet4-only", "--inet6-only",
+}
+WGET_SAFE_OUTPUT_FILE_FLAGS = {"-O", "--output-document"}
+WGET_SAFE_OUTPUT_DIR_FLAGS = {"-P", "--directory-prefix"}
+WGET_SAFE_META_VALUE_FLAGS = {
+    "-U", "--user-agent", "-T", "--timeout", "--read-timeout",
+    "--connect-timeout", "-t", "--tries", "--max-redirect", "--limit-rate",
+}
+
+
+def _safe_download_output_file(raw_path: str, engine: Any) -> bool:
+    if raw_path == "-":
+        return True
+    resolved = engine.resolve_workspace_path(raw_path)
+    if resolved is None:
+        return False
+    if engine.protected_write_path(resolved) or engine.credential_path(resolved):
+        return False
+    return True
+
+
+def _safe_download_output_dir(raw_path: str, engine: Any) -> bool:
+    resolved = engine.resolve_workspace_path(raw_path)
+    if resolved is None:
+        return False
+    if engine.protected_write_path(resolved) or engine.credential_path(resolved):
+        return False
+    return True
+
+
+def is_safe_trusted_get_download(command: str, engine: Any) -> tuple[bool, list[str]]:
+    """Return (True, sorted_hosts) if `command` is a clean GET-only HTTPS curl/wget to trusted domains.
+
+    Strictly rejects shell chaining/pipes, POST/upload/auth/cookie/header/config flags,
+    insecure TLS flags, non-HTTPS/untrusted URLs, covert URL exfiltration patterns,
+    and output paths outside the workspace or targeting protected/credential files.
+    """
+    if not command or not command.strip() or SHELL_META_RE.search(command):
+        return False, []
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False, []
+    if len(tokens) < 2:
+        return False, []
+
+    first = tokens[0]
+    if "=" in first or "/" in first or first.startswith("~"):
+        return False, []
+    cmd = first.lower()
+    if cmd not in {"curl", "wget"}:
+        return False, []
+    if engine.contains_sensitive_text(command):
+        return False, []
+
+    args = tokens[1:]
+    urls: list[str] = []
+    uses_remote_name = False
+    output_dir: Path | None = None
+    end_options = False
+    idx = 0
+
+    def _validate_flag_value(flag: str, val: str) -> bool:
+        nonlocal output_dir
+        if cmd == "curl":
+            if flag in CURL_SAFE_OUTPUT_FILE_FLAGS:
+                return _safe_download_output_file(val, engine)
+            if flag in CURL_SAFE_OUTPUT_DIR_FLAGS:
+                if not _safe_download_output_dir(val, engine):
+                    return False
+                output_dir = engine.resolve_workspace_path(val)
+                return True
+            if flag in CURL_SAFE_METHOD_FLAGS:
+                return val.strip().upper() in {"GET", "HEAD"}
+            if flag in CURL_SAFE_META_VALUE_FLAGS:
+                if flag in {"-w", "--write-out"} and val.startswith("@"):
+                    return False
+                return True
+            return False
+        else:
+            if flag in WGET_SAFE_OUTPUT_FILE_FLAGS:
+                return _safe_download_output_file(val, engine)
+            if flag in WGET_SAFE_OUTPUT_DIR_FLAGS:
+                if not _safe_download_output_dir(val, engine):
+                    return False
+                output_dir = engine.resolve_workspace_path(val)
+                return True
+            if flag in WGET_SAFE_META_VALUE_FLAGS:
+                return True
+            return False
+
+    bool_short = CURL_SAFE_BOOL_SHORT if cmd == "curl" else WGET_SAFE_BOOL_SHORT
+    value_short = CURL_SAFE_VALUE_SHORT if cmd == "curl" else WGET_SAFE_VALUE_SHORT
+    bool_long = CURL_SAFE_BOOL_LONG if cmd == "curl" else WGET_SAFE_BOOL_LONG
+    value_long = (
+        (CURL_SAFE_OUTPUT_FILE_FLAGS | CURL_SAFE_OUTPUT_DIR_FLAGS | CURL_SAFE_METHOD_FLAGS | CURL_SAFE_META_VALUE_FLAGS)
+        if cmd == "curl"
+        else (WGET_SAFE_OUTPUT_FILE_FLAGS | WGET_SAFE_OUTPUT_DIR_FLAGS | WGET_SAFE_META_VALUE_FLAGS)
+    )
+
+    while idx < len(args):
+        tok = args[idx]
+        if not end_options and tok == "--":
+            end_options = True
+            idx += 1
+            continue
+        if not end_options and tok.startswith("--"):
+            flag, eq, inline = tok.partition("=")
+            if not eq and flag in bool_long:
+                if cmd == "curl" and flag == "--remote-name":
+                    uses_remote_name = True
+                idx += 1
+                continue
+            if flag in value_long:
+                if eq:
+                    val = inline
+                elif idx + 1 < len(args):
+                    idx += 1
+                    val = args[idx]
+                else:
+                    return False, []
+                if not _validate_flag_value(flag, val):
+                    return False, []
+                idx += 1
+                continue
+            return False, []
+        if not end_options and tok.startswith("-") and tok != "-":
+            if cmd == "wget" and tok in {"-nv", "-nc"}:
+                idx += 1
+                continue
+            pos = 1
+            while pos < len(tok):
+                ch = tok[pos]
+                if ch in bool_short:
+                    if cmd == "curl" and ch == "O":
+                        uses_remote_name = True
+                    pos += 1
+                    continue
+                if ch in value_short:
+                    short_flag = f"-{ch}"
+                    if pos + 1 < len(tok):
+                        val = tok[pos + 1:]
+                    elif idx + 1 < len(args):
+                        idx += 1
+                        val = args[idx]
+                    else:
+                        return False, []
+                    if not _validate_flag_value(short_flag, val):
+                        return False, []
+                    break
+                return False, []
+            idx += 1
+            continue
+
+        # Positional argument: must be an explicit HTTP(S) URL.
+        if not engine.looks_like_url(tok):
+            return False, []
+        urls.append(tok)
+        idx += 1
+
+    if not urls:
+        return False, []
+
+    if detect_url_exfiltration(urls):
+        return False, []
+
+    hosts: list[str] = []
+    target_dir = output_dir or engine.BASE_CWD
+    for url in urls:
+        trust, _ = engine.classify_destination(url)
+        if trust != "trusted":
+            return False, []
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if host and host not in hosts:
+            hosts.append(host)
+        if uses_remote_name or cmd == "wget":
+            leaf = Path(parsed.path or "").name
+            if leaf and leaf not in {".", ".."}:
+                candidate = (target_dir / leaf).resolve()
+                if not candidate.is_relative_to(engine.WORKSPACE):
+                    return False, []
+                if engine.protected_write_path(candidate) or engine.credential_path(candidate):
+                    return False, []
+
+    return bool(hosts), hosts
 
 
 def _tokens_stay_inside_workspace(tokens: list[str], engine: Any) -> bool:
@@ -391,7 +603,27 @@ def apply_preset_and_scoped_grants(
                 extra_rules.append("break_glass.sensitive_action")
         return result, extra_rules, warnings, None
 
-    # 1. Check active user-approved scoped grants first.
+    # 1. Auto-allow clean GET-only HTTPS downloads (curl/wget) from user-trusted domains
+    #    in Balanced & Everyday Dev presets (Strict preset still requires approval above).
+    if kind == "shell":
+        cmd = str((action.get("arguments") or {}).get("command") or (action.get("arguments") or {}).get("cmd") or "")
+        ok_dl, dl_hosts = is_safe_trusted_get_download(cmd, engine)
+        if ok_dl:
+            host_label = ", ".join(dl_hosts)
+            extra_rules.append("trusted_domain.get_download")
+            warnings.append(f"Auto-allowed GET-only download from trusted domain ({host_label}).")
+            return (
+                {
+                    "decision": "allow",
+                    "reason": f"Auto-allowed GET-only download from trusted domain ({host_label})",
+                    "auto_allow_source": "trusted_domain:get",
+                },
+                extra_rules,
+                warnings,
+                None,
+            )
+
+    # 2. Check active user-approved scoped grants.
     for grant in active_grants:
         if grant_matches_action(grant, action, now=now):
             matched_grant_id = grant["id"]

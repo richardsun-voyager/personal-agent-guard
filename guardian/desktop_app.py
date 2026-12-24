@@ -391,8 +391,14 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         o_box = tk.Frame(win, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
         o_box.pack(fill="x", padx=18, pady=(0, 12))
         tk.Label(o_box, text="4. Additional Options", bg=CARD, fg=TEXT, font=("Sans", 9, "bold")).pack(anchor="w")
-        tk.Label(o_box, text="Trusted HTTPS domains (optional, comma-separated, e.g. docs.python.org):", bg=CARD, fg=MUTED, font=("Sans", 8)).pack(anchor="w", pady=(4, 2))
-        domains_var = tk.StringVar(value="")
+        tk.Label(
+            o_box,
+            text="Trusted HTTPS domains for GET-only downloads (comma-separated, e.g. arxiv.org, docs.python.org):",
+            bg=CARD,
+            fg=MUTED,
+            font=("Sans", 8),
+        ).pack(anchor="w", pady=(4, 2))
+        domains_var = tk.StringVar(value="arxiv.org" if first_run else "")
         tk.Entry(
             o_box,
             textvariable=domains_var,
@@ -797,12 +803,179 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         cursor="hand2",
     ).pack(side="left", padx=(0, 8))
 
+    def open_trusted_domains_dialog():
+        from .presets import SUGGESTED_TRUSTED_DOMAINS
+
+        win = tk.Toplevel(root)
+        win.title("Trusted HTTPS Domains")
+        win.geometry("500x410")
+        win.configure(bg=BG)
+        win.transient(root)
+
+        tk.Label(win, text="Trusted HTTPS Domains (GET-only downloads)", bg=BG, fg=TEXT, font=("Sans", 11, "bold")).pack(
+            anchor="w", padx=16, pady=(14, 4)
+        )
+        tk.Label(
+            win,
+            text="GET-only curl/wget/fetch downloads from these domains (and subdomains) run automatically in Balanced and Everyday Dev presets. Unknown domains and uploads still require review.",
+            bg=BG,
+            fg=MUTED,
+            font=("Sans", 8),
+            wraplength=468,
+            justify="left",
+        ).pack(anchor="w", padx=16, pady=(0, 10))
+
+        add_row = tk.Frame(win, bg=BG)
+        add_row.pack(fill="x", padx=16, pady=(0, 8))
+        new_domain_var = tk.StringVar(value="")
+        entry = tk.Entry(
+            add_row,
+            textvariable=new_domain_var,
+            bg=INPUT,
+            fg=TEXT,
+            insertbackground=TEXT,
+            relief="flat",
+            font=("Monospace", 9),
+        )
+        entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
+
+        listbox = tk.Listbox(
+            win,
+            bg=INPUT,
+            fg=TEXT,
+            selectbackground="#1d4ed8",
+            selectforeground=TEXT,
+            relief="flat",
+            font=("Monospace", 10),
+            height=7,
+        )
+
+        def reload_domains():
+            listbox.delete(0, "end")
+            try:
+                snap = api_request(port, get_token(), "/v1/status", timeout=2.0)
+                domains = ((snap.get("policies") or {}).get("default") or {}).get("trusted_destinations") or []
+            except Exception as exc:
+                messagebox.showerror("Trusted Domains", str(exc), parent=win)
+                return
+            for host in domains:
+                listbox.insert("end", host)
+
+        def add_domains_text(raw_text: str):
+            hosts = [part.strip() for part in raw_text.split(",") if part.strip()]
+            if not hosts:
+                return
+            try:
+                for host in hosts:
+                    api_request(port, get_token(), "/v1/config/trusted-destinations", {"profile": "default", "add": host})
+                new_domain_var.set("")
+                reload_domains()
+                refresh_once()
+            except Exception as exc:
+                messagebox.showerror("Invalid Domain", str(exc), parent=win)
+
+        def remove_selected():
+            sel = listbox.curselection()
+            if not sel:
+                return
+            host = listbox.get(sel[0])
+            try:
+                api_request(port, get_token(), "/v1/config/trusted-destinations", {"profile": "default", "remove": host})
+                reload_domains()
+                refresh_once()
+            except Exception as exc:
+                messagebox.showerror("Trusted Domains", str(exc), parent=win)
+
+        entry.bind("<Return>", lambda _e: add_domains_text(new_domain_var.get()))
+        tk.Button(
+            add_row,
+            text="+ Add Domain",
+            command=lambda: add_domains_text(new_domain_var.get()),
+            bg="#0284c7",
+            fg=TEXT,
+            activebackground="#0369a1",
+            activeforeground=TEXT,
+            relief="flat",
+            padx=10,
+            pady=5,
+            font=("Sans", 9, "bold"),
+            cursor="hand2",
+        ).pack(side="right")
+
+        sug_row = tk.Frame(win, bg=BG)
+        sug_row.pack(fill="x", padx=16, pady=(0, 8))
+        tk.Label(sug_row, text="Quick add:", bg=BG, fg=MUTED, font=("Sans", 8)).pack(side="left", padx=(0, 6))
+        for dom in SUGGESTED_TRUSTED_DOMAINS:
+            tk.Button(
+                sug_row,
+                text=f"+ {dom}",
+                command=lambda d=dom: add_domains_text(d),
+                bg=CARD,
+                fg=CYAN,
+                activebackground="#1a2742",
+                activeforeground=TEXT,
+                relief="flat",
+                padx=6,
+                pady=2,
+                font=("Monospace", 8),
+                cursor="hand2",
+            ).pack(side="left", padx=2)
+
+        listbox.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+
+        footer = tk.Frame(win, bg=BG)
+        footer.pack(fill="x", padx=16, pady=(0, 14))
+        tk.Button(
+            footer,
+            text="Remove Selected",
+            command=remove_selected,
+            bg="#7f1d1d",
+            fg=TEXT,
+            activebackground="#991b1b",
+            activeforeground=TEXT,
+            relief="flat",
+            padx=10,
+            pady=5,
+            font=("Sans", 9, "bold"),
+            cursor="hand2",
+        ).pack(side="left")
+        tk.Button(
+            footer,
+            text="Done",
+            command=win.destroy,
+            bg=CARD,
+            fg=TEXT,
+            relief="flat",
+            padx=14,
+            pady=5,
+            font=("Sans", 9),
+            cursor="hand2",
+        ).pack(side="right")
+
+        reload_domains()
+        win.grab_set()
+
     tk.Button(
         controls,
         text="+ Protect Folder",
         command=add_folder_dialog,
         bg="#1e293b",
         fg=TEXT,
+        activebackground="#334155",
+        activeforeground=TEXT,
+        relief="flat",
+        padx=12,
+        pady=7,
+        font=("Sans", 9, "bold"),
+        cursor="hand2",
+    ).pack(side="left", padx=(0, 8))
+
+    tk.Button(
+        controls,
+        text="Trusted Domains",
+        command=open_trusted_domains_dialog,
+        bg="#1e293b",
+        fg=CYAN,
         activebackground="#334155",
         activeforeground=TEXT,
         relief="flat",
