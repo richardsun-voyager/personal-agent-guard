@@ -131,10 +131,12 @@ def apply_setup_choices(
     preset: str = "balanced",
     trusted_domains: list[str] | None = None,
     start_at_login: bool = False,
+    disable_codex_web_search: bool | None = None,
+    codex_config: Path | None = None,
     port: int = DEFAULT_PORT,
 ) -> dict:
     """Apply Desktop Setup Wizard selections: folder, hooks, preset, trusted domains, and service."""
-    from .config_editor import add_project, update_trusted_destinations
+    from .config_editor import add_project, set_codex_web_search_disabled, update_trusted_destinations
     from .health_check import repair_project_hooks
     from .presets import PROTECTION_PRESETS
 
@@ -168,6 +170,14 @@ def apply_setup_choices(
             for host in clean_hosts:
                 api_request(port, token, "/v1/config/trusted-destinations", {"profile": "default", "add": host})
             api_request(port, token, "/v1/preset", {"preset": selected_preset})
+            codex_ws_status = None
+            if disable_codex_web_search is not None:
+                if codex_config is not None:
+                    codex_ws_status = set_codex_web_search_disabled(disable_codex_web_search, config_path=codex_config)
+                else:
+                    codex_ws_status = api_request(
+                        port, token, "/v1/config/codex-web-search", {"disabled": bool(disable_codex_web_search)}
+                    )
             if start_at_login:
                 try:
                     toggle_start_at_login(True, cfg=cfg)
@@ -179,6 +189,7 @@ def apply_setup_choices(
                 "hooks": hook_results,
                 "preset": selected_preset,
                 "state_dir": str(state_dir),
+                "codex_web_search": codex_ws_status,
             }
 
     if not cfg.exists():
@@ -191,7 +202,15 @@ def apply_setup_choices(
         update_trusted_destinations(cfg, profile="default", add=host)
 
     _, state_dir = setup_agent.ensure_runtime(cfg)
-    hook_results = repair_project_hooks(resolved, clean_hooks, state_dir) if clean_hooks else {}
+    hook_results = (
+        repair_project_hooks(resolved, clean_hooks, state_dir, config_path=cfg, project_id=project_id)
+        if clean_hooks
+        else {}
+    )
+
+    codex_ws_status = None
+    if disable_codex_web_search is not None:
+        codex_ws_status = set_codex_web_search_disabled(disable_codex_web_search, config_path=codex_config)
 
     if start_at_login:
         try:
@@ -215,6 +234,7 @@ def apply_setup_choices(
         "hooks": hook_results,
         "preset": selected_preset,
         "state_dir": str(state_dir),
+        "codex_web_search": codex_ws_status,
     }
 
 
@@ -263,7 +283,7 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         win = tk.Toplevel(root)
         win.title("Personal AI Guardian — Setup Wizard" if first_run else "Protect Folder & Options")
         win.configure(bg=BG)
-        win.geometry("540x560")
+        win.geometry("560x625")
         win.resizable(False, False)
 
         tk.Label(win, text="GUIDED WORKSPACE & GUARDRAIL SETUP", bg=BG, fg=CYAN, font=("Sans", 8, "bold")).pack(anchor="w", padx=18, pady=(14, 2))
@@ -325,6 +345,7 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             ("codex", "Codex CLI", "writes .codex/hooks.json (run /hooks once in Codex)"),
             ("claude-code", "Claude Code", "writes .claude/settings.json"),
             ("opencode", "OpenCode", "adds plugin to opencode.json"),
+            ("deepseek-harness", "DeepSeek Harness (DSH)", "writes .dsh-guardian.env + grants client"),
         ):
             is_found = bool(detected.get(slug, {}).get("installed"))
             default_checked = is_found if any_detected else (slug in {"codex", "claude-code"})
@@ -382,6 +403,21 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             font=("Monospace", 9),
         ).pack(fill="x", ipady=4, pady=(0, 6))
 
+        from .config_editor import get_codex_web_search_status
+
+        disable_web_search_var = tk.BooleanVar(value=bool(get_codex_web_search_status().get("disabled")))
+        tk.Checkbutton(
+            o_box,
+            text="Disable Codex hosted web_search (blocks unhooked web.run; use MCP search)",
+            variable=disable_web_search_var,
+            bg=CARD,
+            fg=AMBER,
+            selectcolor=INPUT,
+            activebackground=CARD,
+            activeforeground=TEXT,
+            font=("Sans", 8, "bold"),
+        ).pack(anchor="w")
+
         login_var = tk.BooleanVar(value=_autostart_entry_path().exists())
         tk.Checkbutton(
             o_box,
@@ -421,6 +457,7 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
                     preset=preset_var.get(),
                     trusted_domains=domains,
                     start_at_login=login_var.get(),
+                    disable_codex_web_search=disable_web_search_var.get(),
                     port=port,
                 )
             except Exception as exc:
@@ -775,6 +812,41 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         cursor="hand2",
     ).pack(side="left", padx=(0, 8))
 
+    from .config_editor import get_codex_web_search_status
+
+    options_bar = tk.Frame(root, bg=BG)
+    options_bar.pack(fill="x", padx=14, pady=(0, 8))
+
+    codex_ws_var = tk.BooleanVar(value=bool(get_codex_web_search_status().get("disabled")))
+
+    def on_codex_web_search_toggle():
+        desired = bool(codex_ws_var.get())
+        try:
+            res = api_request(port, get_token(), "/v1/config/codex-web-search", {"disabled": desired})
+            codex_ws_var.set(bool(res.get("disabled")))
+            state_lbl = 'disabled (web_search = "disabled")' if res.get("disabled") else "enabled (Codex default)"
+            messagebox.showinfo(
+                "Codex Web Search Updated",
+                f"Codex hosted web_search is now {state_lbl} in:\n{res.get('path')}\n\nRestart Codex for this change to take effect.",
+            )
+            refresh_once()
+        except Exception as exc:
+            codex_ws_var.set(not desired)
+            messagebox.showerror("Codex Config Error", str(exc))
+
+    tk.Checkbutton(
+        options_bar,
+        text="Disable Codex hosted web_search (block unhooked web.run)",
+        variable=codex_ws_var,
+        command=on_codex_web_search_toggle,
+        bg=BG,
+        fg=AMBER,
+        selectcolor=INPUT,
+        activebackground=BG,
+        activeforeground=TEXT,
+        font=("Sans", 8, "bold"),
+    ).pack(side="left")
+
     autostart_var = tk.BooleanVar(value=_autostart_entry_path().exists())
 
     def on_autostart_toggle():
@@ -785,17 +857,17 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             messagebox.showerror("Autostart", str(exc))
 
     tk.Checkbutton(
-        controls,
+        options_bar,
         text="Start at login",
         variable=autostart_var,
         command=on_autostart_toggle,
-        bg=CARD,
+        bg=BG,
         fg=MUTED,
         selectcolor=INPUT,
-        activebackground=CARD,
+        activebackground=BG,
         activeforeground=TEXT,
         font=("Sans", 8),
-    ).pack(side="left", padx=(4, 0))
+    ).pack(side="right")
 
     service_btn_var = tk.StringVar(value="Stop Service")
     tk.Button(
@@ -850,6 +922,9 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             btn.configure(bg="#1d2f4d" if is_active else CARD)
         for key, btn in preset_buttons.items():
             btn.configure(bg="#1d2f4d" if key == preset else CARD)
+        ws_info = ((snap.get("health") or {}).get("codex_web_search") or {})
+        if "disabled" in ws_info:
+            codex_ws_var.set(bool(ws_info["disabled"]))
 
         active_grants = snap.get("scoped_grants") or []
         if active_grants:

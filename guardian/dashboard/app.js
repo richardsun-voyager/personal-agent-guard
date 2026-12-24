@@ -2,7 +2,8 @@ const SVG_NS = "http://www.w3.org/2000/svg"
 const el = (id) => document.getElementById(id)
 
 let snapshot = null
-let stream = null
+let pollTimer = null
+let pollInFlight = false
 let activeTab = "overview"
 let activeDecision = ""
 let searchQuery = ""
@@ -48,7 +49,11 @@ async function api(path, body) {
         },
   )
   const result = await response.json()
-  if (!response.ok) throw new Error(result.error || result.reason || `HTTP ${response.status}`)
+  if (!response.ok) {
+    const err = new Error(result.error || result.reason || `HTTP ${response.status}`)
+    err.status = response.status
+    throw err
+  }
   return result
 }
 
@@ -1222,6 +1227,41 @@ async function runTrajectoryAnalysis(dryRun) {
   }
 }
 
+function stopPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
+function showLockedGate() {
+  stopPolling()
+  el("console").hidden = true
+  el("login-gate").hidden = false
+  el("last-sync").hidden = true
+  el("refresh-btn").hidden = true
+  el("mode-switcher").hidden = true
+  if (el("preset-switcher")) el("preset-switcher").hidden = true
+  setConnection("status-warn", "Locked")
+}
+
+async function pollStatus() {
+  if (pollInFlight) return
+  pollInFlight = true
+  try {
+    render(await api("/v1/status"))
+    setConnection("status-online", "Guardian online")
+  } catch (error) {
+    if (error && (error.status === 401 || error.status === 403)) {
+      showLockedGate()
+    } else {
+      setConnection("status-warn", "Reconnecting")
+    }
+  } finally {
+    pollInFlight = false
+  }
+}
+
 async function connect() {
   try {
     render(await api("/v1/status"))
@@ -1230,23 +1270,10 @@ async function connect() {
     el("login-notice").textContent = ""
     el("notice").textContent = ""
     setConnection("status-online", "Guardian online")
-    stream?.close()
-    stream = new EventSource("/v1/stream")
-    stream.onmessage = (event) => {
-      render(JSON.parse(event.data))
-      setConnection("status-online", "Guardian online")
-    }
-    stream.onerror = () => {
-      setConnection("status-warn", "Reconnecting")
-    }
+    stopPolling()
+    pollTimer = setInterval(pollStatus, 2500)
   } catch {
-    el("console").hidden = true
-    el("login-gate").hidden = false
-    el("last-sync").hidden = true
-    el("refresh-btn").hidden = true
-    el("mode-switcher").hidden = true
-    if (el("preset-switcher")) el("preset-switcher").hidden = true
-    setConnection("status-warn", "Locked")
+    showLockedGate()
   }
 }
 

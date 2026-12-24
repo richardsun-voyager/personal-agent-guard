@@ -134,6 +134,36 @@ def _inspect_opencode_file(path: Path) -> dict[str, Any]:
     }
 
 
+def _inspect_dsh_file(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"present": False, "valid": False, "script_exists": False, "script_path": None, "status": "not_installed"}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except Exception:
+        return {"present": True, "valid": False, "script_exists": False, "script_path": None, "status": "malformed"}
+    hook_path = None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("GUARDIAN_DSH_HOOK="):
+            raw = line.split("=", 1)[1].strip()
+            try:
+                parts = shlex.split(raw)
+                hook_path = parts[0] if parts else raw
+            except ValueError:
+                hook_path = raw.strip("'\"")
+            break
+    if not hook_path:
+        return {"present": True, "valid": False, "script_exists": False, "script_path": None, "status": "malformed"}
+    exists = Path(hook_path).is_file()
+    return {
+        "present": True,
+        "valid": exists,
+        "script_exists": exists,
+        "script_path": hook_path,
+        "status": "installed" if exists else "stale_path",
+    }
+
+
 def check_protection_health(config: Any, store: Any) -> dict[str, Any]:
     """Build a plain-English Protection Health Check report across all protected folders."""
     installed_agents = detect_installed_agents()
@@ -157,6 +187,7 @@ def check_protection_health(config: Any, store: Any) -> dict[str, Any]:
             "codex": _inspect_hook_file(proj_root / ".codex/hooks.json", "adapters/codex/hooks/guard_hook.py"),
             "claude-code": _inspect_hook_file(proj_root / ".claude/settings.json", "adapters/claude-code/guard_hook.py"),
             "opencode": _inspect_opencode_file(proj_root / "opencode.json"),
+            "deepseek-harness": _inspect_dsh_file(proj_root / ".dsh-guardian.env"),
         }
 
         for agent_slug, result in checks.items():
@@ -222,14 +253,24 @@ def check_protection_health(config: Any, store: Any) -> dict[str, Any]:
             }
         )
 
+    from .config_editor import get_codex_web_search_status
+
     return {
         "installed_agents": installed_agents,
         "projects": projects_health,
         "issues_count": overall_issues,
+        "codex_web_search": get_codex_web_search_status(),
     }
 
 
-def repair_project_hooks(project_dir: Path, agents: list[str], state_dir: Path) -> dict[str, str]:
+def repair_project_hooks(
+    project_dir: Path,
+    agents: list[str],
+    state_dir: Path,
+    *,
+    config_path: Path | None = None,
+    project_id: str | None = None,
+) -> dict[str, str]:
     """Install or refresh Guardian hook commands in `project_dir` with current valid paths."""
     resolved = Path(project_dir).expanduser().resolve()
     if not resolved.is_dir():
@@ -254,6 +295,14 @@ def repair_project_hooks(project_dir: Path, agents: list[str], state_dir: Path) 
                 _strip_opencode_plugin(resolved / "opencode.json")
                 setup.merge_opencode_config(resolved / "opencode.json", ROOT / "adapters/opencode")
                 results[agent] = "installed"
+            elif agent == "deepseek-harness":
+                resolved_proj_id = project_id or "project_1"
+                if config_path is not None and Path(config_path).exists():
+                    _, _, proj_ids = setup.ensure_project_and_client(Path(config_path), [resolved], "deepseek-harness")
+                    if proj_ids:
+                        resolved_proj_id = proj_ids[0]
+                setup.write_dsh_env(resolved, resolved_proj_id, py_exec, state_dir)
+                results[agent] = "installed (.dsh-guardian.env)"
             else:
                 results[agent] = "unsupported for automatic project hook repair"
         except Exception as exc:
@@ -324,9 +373,18 @@ def remove_project_hooks(project_dir: Path) -> dict[str, bool]:
     """Cleanly remove Guardian hook entries from a project folder without deleting user hooks."""
     resolved = Path(project_dir).expanduser().resolve()
     if not resolved.is_dir():
-        return {"codex": False, "claude-code": False, "opencode": False}
+        return {"codex": False, "claude-code": False, "opencode": False, "deepseek-harness": False}
+    dsh_env = resolved / ".dsh-guardian.env"
+    dsh_removed = False
+    if dsh_env.exists() and not dsh_env.is_symlink():
+        try:
+            dsh_env.unlink()
+            dsh_removed = True
+        except OSError:
+            pass
     return {
         "codex": _strip_guardian_hooks_file(resolved / ".codex/hooks.json", "adapters/codex/hooks/guard_hook.py"),
         "claude-code": _strip_guardian_hooks_file(resolved / ".claude/settings.json", "adapters/claude-code/guard_hook.py"),
         "opencode": _strip_opencode_plugin(resolved / "opencode.json"),
+        "deepseek-harness": dsh_removed,
     }

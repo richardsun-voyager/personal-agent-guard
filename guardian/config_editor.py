@@ -248,3 +248,84 @@ def update_trusted_destinations(
         _backup(config_path)
         _atomic_write_private(config_path, updated)
     return hosts
+
+
+def codex_config_path(home: Path | None = None) -> Path:
+    base = Path(home).expanduser().resolve() if home is not None else Path.home().resolve()
+    return base / ".codex" / "config.toml"
+
+
+def get_codex_web_search_status(config_path: Path | None = None) -> dict[str, object]:
+    """Read top-level `web_search` setting from ~/.codex/config.toml."""
+    path = config_path or codex_config_path()
+    if not path.exists():
+        return {"disabled": False, "mode": None, "path": str(path), "exists": False}
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        mode = data.get("web_search") if isinstance(data, dict) else None
+    except Exception:
+        mode = None
+    return {
+        "disabled": str(mode).lower() == "disabled" if mode is not None else False,
+        "mode": mode if isinstance(mode, str) else None,
+        "path": str(path),
+        "exists": True,
+    }
+
+
+def set_codex_web_search_disabled(disabled: bool, *, config_path: Path | None = None) -> dict[str, object]:
+    """Safely set or clear top-level `web_search = "disabled"` in ~/.codex/config.toml.
+
+    Preserves all existing tables, profiles, and MCP server entries, and backs up existing files.
+    """
+    path = config_path or codex_config_path()
+    if path.is_symlink() or (path.parent.exists() and path.parent.is_symlink()):
+        raise ValueError(f"Refusing to modify symlinked Codex config: {path}")
+
+    original = ""
+    if path.exists():
+        try:
+            original = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"Cannot read Codex config {path}: {exc}") from exc
+        tomllib.loads(original)
+
+    lines = original.splitlines(keepends=True)
+    first_table_idx = len(lines)
+    existing_key_idx = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            first_table_idx = idx
+            break
+        if re.match(r"^web_search\s*=", stripped):
+            existing_key_idx = idx
+
+    if disabled:
+        entry = 'web_search = "disabled"\n'
+        if existing_key_idx is not None:
+            lines[existing_key_idx] = entry
+        else:
+            # Insert before the first [section] header (after any leading comments).
+            insert_at = 0
+            while insert_at < first_table_idx and (
+                not lines[insert_at].strip() or lines[insert_at].lstrip().startswith("#")
+            ):
+                insert_at += 1
+            lines.insert(insert_at, entry)
+    else:
+        if existing_key_idx is not None:
+            del lines[existing_key_idx]
+
+    updated = "".join(lines)
+    if updated and not updated.endswith("\n"):
+        updated += "\n"
+    if updated.strip():
+        tomllib.loads(updated)
+
+    if updated != original or (disabled and not path.exists()):
+        if path.exists():
+            _backup(path)
+        _atomic_write_private(path, updated)
+
+    return get_codex_web_search_status(path)

@@ -15,7 +15,12 @@ import traceback
 from urllib.parse import urlparse, parse_qs
 
 from .config import Configuration
-from .config_editor import add_project, remove_project, update_trusted_destinations
+from .config_editor import (
+    add_project,
+    remove_project,
+    set_codex_web_search_disabled,
+    update_trusted_destinations,
+)
 from .core import Guardian
 
 
@@ -256,7 +261,11 @@ def handler_for(guardian):
                         Path(guardian.config.projects[project_id]["root"]),
                         agents,
                         guardian.config.state_dir,
+                        config_path=guardian.config.path,
+                        project_id=project_id,
                     )
+                    if "deepseek-harness" in agents:
+                        guardian.reload_config()
                     return self.send(200, {"ok": True, "project_id": project_id, "hooks": repaired})
                 if self.path == "/v1/health/test":
                     if identity != "@admin":
@@ -289,11 +298,16 @@ def handler_for(guardian):
                     if requested_hooks:
                         try:
                             from .health_check import repair_project_hooks
+                            hook_list = [str(a) for a in requested_hooks]
                             hook_results = repair_project_hooks(
                                 resolved_dir,
-                                [str(a) for a in requested_hooks],
+                                hook_list,
                                 guardian.config.state_dir,
+                                config_path=guardian.config.path,
+                                project_id=project_id,
                             )
+                            if "deepseek-harness" in hook_list:
+                                guardian.reload_config()
                         except Exception as exc:
                             hook_results = {"error": str(exc)}
                     return self.send(
@@ -322,6 +336,13 @@ def handler_for(guardian):
                     )
                     guardian.reload_config()
                     return self.send(200, {"ok": True, "trusted_destinations": hosts})
+                if self.path == "/v1/config/codex-web-search":
+                    if identity != "@admin":
+                        return self.send(403, {"error": "Dashboard authorization required"})
+                    if not isinstance(payload.get("disabled"), bool):
+                        raise ValueError("disabled must be a boolean")
+                    status = set_codex_web_search_disabled(payload["disabled"])
+                    return self.send(200, {"ok": True, **status})
                 if self.path.startswith("/v1/approvals/") and self.path.endswith("/resolve"):
                     if identity != "@admin":
                         return self.send(403, {"error": "Dashboard authorization required"})

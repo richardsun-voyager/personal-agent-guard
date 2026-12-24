@@ -358,7 +358,7 @@ class PlanAOrdinaryUserTests(unittest.TestCase):
         res = apply_setup_choices(
             cfg=self.config_path,
             folder=str(wizard_dir),
-            hooks=["codex", "claude-code"],
+            hooks=["codex", "claude-code", "opencode", "deepseek-harness"],
             preset="everyday",
             trusted_domains=["docs.python.org"],
             start_at_login=False,
@@ -368,9 +368,56 @@ class PlanAOrdinaryUserTests(unittest.TestCase):
         self.assertEqual(res["preset"], "everyday")
         self.assertTrue((wizard_dir / ".codex/hooks.json").is_file())
         self.assertTrue((wizard_dir / ".claude/settings.json").is_file())
+        self.assertTrue((wizard_dir / "opencode.json").is_file())
+        self.assertTrue((wizard_dir / ".dsh-guardian.env").is_file())
         self.assertEqual(self.guard.preset, "everyday")
-        self.guard.reload_config()
+        self.assertIn("deepseek-harness", self.guard.config.clients)
         self.assertIn("docs.python.org", self.guard.config.policy("default")["trusted_destinations"])
+        health = check_protection_health(self.guard.config, self.guard.store)
+        wiz_health = next(p for p in health["projects"] if p["root"] == str(wizard_dir.resolve()))
+        self.assertEqual(wiz_health["hooks"]["deepseek-harness"]["status"], "installed")
+        removed = remove_project_hooks(wizard_dir)
+        self.assertTrue(removed["deepseek-harness"])
+        self.assertFalse((wizard_dir / ".dsh-guardian.env").exists())
+
+    def test_codex_web_search_disable_and_reenable_preserves_config(self):
+        from guardian import toml_compat as tomllib
+        from guardian.config_editor import get_codex_web_search_status, set_codex_web_search_disabled
+        from guardian.desktop_app import apply_setup_choices
+
+        codex_cfg = self.root / ".codex/config.toml"
+        codex_cfg.parent.mkdir(parents=True)
+        codex_cfg.write_text('# user comment\nmodel = "gpt-5"\n\n[mcp_servers.search]\ncommand = "npx"\n')
+
+        st1 = set_codex_web_search_disabled(True, config_path=codex_cfg)
+        self.assertTrue(st1["disabled"])
+        self.assertEqual(st1["mode"], "disabled")
+        parsed = tomllib.loads(codex_cfg.read_text())
+        self.assertEqual(parsed["web_search"], "disabled")
+        self.assertEqual(parsed["model"], "gpt-5")
+        self.assertEqual(parsed["mcp_servers"]["search"]["command"], "npx")
+        self.assertTrue(list(codex_cfg.parent.glob("config.toml.backup-*")))
+
+        # Re-enabling removes top-level web_search cleanly without touching other keys.
+        st2 = set_codex_web_search_disabled(False, config_path=codex_cfg)
+        self.assertFalse(st2["disabled"])
+        parsed2 = tomllib.loads(codex_cfg.read_text())
+        self.assertNotIn("web_search", parsed2)
+        self.assertEqual(parsed2["model"], "gpt-5")
+
+        # Desktop setup wizard applies disable_codex_web_search cleanly.
+        w_dir = self.root / "wizard_ws"
+        res = apply_setup_choices(
+            cfg=self.config_path,
+            folder=str(w_dir),
+            hooks=["codex"],
+            preset="balanced",
+            disable_codex_web_search=True,
+            codex_config=codex_cfg,
+            port=self.server.server_port,
+        )
+        self.assertTrue(res["codex_web_search"]["disabled"])
+        self.assertTrue(get_codex_web_search_status(codex_cfg)["disabled"])
 
 
 if __name__ == "__main__":
