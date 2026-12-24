@@ -318,6 +318,38 @@ class PlanAOrdinaryUserTests(unittest.TestCase):
                 client_post("codex", "/v1/events", {"event_type": "session.started"})
             self.assertIn("Personal AI Guardian is not running", str(caught.exception))
 
+    def test_protect_folder_errors_return_clear_400_and_handle_multiline_toml(self):
+        from guardian.desktop_app import api_request
+
+        # Missing folder must return a clear 400 error (never opaque HTTP 500).
+        with self.assertRaises(RuntimeError) as caught:
+            api_request(
+                self.server.server_port,
+                self.config.admin_token,
+                "/v1/config/projects",
+                {"root": str(self.root / "does_not_exist"), "install_hooks": ["codex"]},
+            )
+        self.assertIn("HTTP 400", str(caught.exception))
+        self.assertIn("does not exist", str(caught.exception))
+
+        # Multiline projects = [...] in guardian.local.toml must update cleanly.
+        self.config_path.write_text(
+            f'[projects.proj1]\nroot = {json.dumps(str(self.project1))}\n'
+            '[profiles.default]\ntrusted_destinations = []\n'
+            '[clients.codex]\nprofile = "default"\nprojects = [\n  "proj1",\n]\n'
+            '[clients.claude-code]\nprofile = "default"\nprojects = ["proj1"]\n'
+        )
+        self.guard.reload_config()
+        res = api_request(
+            self.server.server_port,
+            self.config.admin_token,
+            "/v1/config/projects",
+            {"root": str(self.other_dir), "install_hooks": ["codex", "claude-code", "opencode"]},
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["hooks"]["claude-code"], "installed")
+        self.assertEqual(res["hooks"]["opencode"], "installed")
+
 
 if __name__ == "__main__":
     unittest.main()

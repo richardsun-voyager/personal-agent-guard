@@ -245,15 +245,15 @@ def repair_project_hooks(project_dir: Path, agents: list[str], state_dir: Path) 
             if agent == "codex":
                 _strip_guardian_hooks_file(resolved / ".codex/hooks.json", "adapters/codex/hooks/guard_hook.py")
                 inst.merge_codex(resolved, py_exec, state_dir)
-                results[agent] = "repaired (open /hooks in Codex to trust)"
+                results[agent] = "installed (open /hooks in Codex to trust)"
             elif agent == "claude-code":
                 _strip_guardian_hooks_file(resolved / ".claude/settings.json", "adapters/claude-code/guard_hook.py")
                 inst.merge_claude(resolved, py_exec, state_dir)
-                results[agent] = "repaired"
+                results[agent] = "installed"
             elif agent == "opencode":
                 _strip_opencode_plugin(resolved / "opencode.json")
                 setup.merge_opencode_config(resolved / "opencode.json", ROOT / "adapters/opencode")
-                results[agent] = "repaired"
+                results[agent] = "installed"
             else:
                 results[agent] = "unsupported for automatic project hook repair"
         except Exception as exc:

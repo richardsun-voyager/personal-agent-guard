@@ -176,11 +176,17 @@ def ensure_runtime(config_file: Path) -> tuple[Path, Path]:
     if not python.exists():
         print("Creating Guardian's private Python environment (offline, no downloads)...")
         try:
-            venv.EnvBuilder(with_pip=False).create(ROOT / ".venv")
+            venv.EnvBuilder(symlinks=(os.name != "nt"), with_pip=False).create(ROOT / ".venv")
         except (OSError, subprocess.SubprocessError):
             print("Note: python3-venv is not installed; using your current Python directly (no pip packages needed).")
             python = Path(sys.executable)
-    subprocess.run([str(python), "-c", "import sys; assert sys.version_info >= (3, 9)"], check=True)
+    if not python.exists() or subprocess.run(
+        [str(python), "-c", "import sys; assert sys.version_info >= (3, 9)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode != 0:
+        python = Path(sys.executable)
+        subprocess.run([str(python), "-c", "import sys; assert sys.version_info >= (3, 9)"], check=True)
     subprocess.run([str(python), "-m", "guardian", "--config", str(config_file), "--check"], cwd=ROOT, check=True)
 
     runner = ROOT / "run-guardian.sh"

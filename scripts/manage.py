@@ -47,7 +47,19 @@ def state_dir_for(cfg: Path) -> Path:
 
 def guardian_python() -> Path:
     venv_py = ROOT / ".venv/bin/python"
-    return venv_py if venv_py.exists() else Path(sys.executable)
+    if venv_py.exists():
+        try:
+            res = subprocess.run(
+                [str(venv_py), "-c", "import sys; assert sys.version_info >= (3, 9)"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+            if res.returncode == 0:
+                return venv_py
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return Path(sys.executable)
 
 
 def is_healthy(port: int = DEFAULT_PORT, timeout: float = 1.5) -> bool:
@@ -69,19 +81,23 @@ def wait_for_health(port: int = DEFAULT_PORT, seconds: float = 8.0) -> bool:
 
 
 def has_systemd_service() -> bool:
-    return (
-        sys.platform == "linux"
-        and shutil.which("systemctl") is not None
-        and (Path.home() / ".config/systemd/user/agent-guardian.service").exists()
-    )
+    unit = Path.home() / ".config/systemd/user/agent-guardian.service"
+    if sys.platform != "linux" or shutil.which("systemctl") is None or not unit.exists():
+        return False
+    try:
+        return str(ROOT) in unit.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
 
 
 def has_launchd_service() -> bool:
-    return (
-        sys.platform == "darwin"
-        and shutil.which("launchctl") is not None
-        and (Path.home() / "Library/LaunchAgents/local.agent-guardian.plist").exists()
-    )
+    plist = Path.home() / "Library/LaunchAgents/local.agent-guardian.plist"
+    if sys.platform != "darwin" or shutil.which("launchctl") is None or not plist.exists():
+        return False
+    try:
+        return str(ROOT) in plist.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
 
 
 def pid_file(state_dir: Path) -> Path:

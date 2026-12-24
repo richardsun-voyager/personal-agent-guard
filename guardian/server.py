@@ -7,8 +7,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import secrets
+import sys
 import threading
 import time
+import traceback
 from urllib.parse import urlparse, parse_qs
 
 from .config import Configuration
@@ -137,6 +139,7 @@ def handler_for(guardian):
 
         def do_POST(self):
             self.close_connection = True
+            identity = None
             if not self.valid_host() or not self.same_origin():
                 return self.send(403, {"error": "Invalid host or cross-origin request"})
             if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
@@ -243,30 +246,15 @@ def handler_for(guardian):
                     hook_results = {}
                     requested_hooks = payload.get("install_hooks") or []
                     if requested_hooks:
-                        import importlib.util
-                        import sys as _sys
-                        root_dir = Path(__file__).resolve().parents[1]
-                        py_bin = root_dir / ".venv/bin/python"
-                        py_exec = py_bin if py_bin.exists() else Path(_sys.executable)
-                        spec_i = importlib.util.spec_from_file_location("guardian_inst_ui", root_dir / "scripts/install.py")
-                        mod_i = importlib.util.module_from_spec(spec_i)
-                        spec_i.loader.exec_module(mod_i)
-                        spec_s = importlib.util.spec_from_file_location("guardian_setup_ui", root_dir / "scripts/setup_agent.py")
-                        mod_s = importlib.util.module_from_spec(spec_s)
-                        spec_s.loader.exec_module(mod_s)
-                        for hook_agent in requested_hooks:
-                            try:
-                                if hook_agent == "claude-code":
-                                    mod_i.merge_claude(resolved_dir, py_exec, guardian.config.state_dir)
-                                    hook_results[hook_agent] = "installed"
-                                elif hook_agent == "codex":
-                                    mod_i.merge_codex(resolved_dir, py_exec, guardian.config.state_dir)
-                                    hook_results[hook_agent] = "installed (trust via /hooks in Codex)"
-                                elif hook_agent == "opencode":
-                                    mod_s.merge_opencode_config(resolved_dir / "opencode.json", root_dir / "adapters/opencode")
-                                    hook_results[hook_agent] = "installed"
-                            except Exception as exc:
-                                hook_results[hook_agent] = f"error: {exc}"
+                        try:
+                            from .health_check import repair_project_hooks
+                            hook_results = repair_project_hooks(
+                                resolved_dir,
+                                [str(a) for a in requested_hooks],
+                                guardian.config.state_dir,
+                            )
+                        except Exception as exc:
+                            hook_results = {"error": str(exc)}
                     return self.send(
                         200,
                         {"ok": True, "project_id": project_id, "root": str(resolved_dir), "hooks": hook_results},
@@ -404,9 +392,19 @@ def handler_for(guardian):
                     return self.send(200, guardian.ingest(identity, payload, register=True))
                 self.send(404, {"error": "not_found"})
             except (ValueError, KeyError, TypeError) as exc:
-                self.send(400, {"decision": "block", "reason": str(exc)})
-            except Exception:
-                self.send(500, {"decision": "block", "reason": "Guardian internal error; failing closed"})
+                self.send(400, {"error": str(exc), "decision": "block", "reason": str(exc)})
+            except OSError as exc:
+                print(f"[guardian] OS error on {self.path}: {exc}", file=sys.stderr, flush=True)
+                msg = str(exc) if identity == "@admin" else "Guardian filesystem error; failing closed"
+                self.send(400 if identity == "@admin" else 500, {"error": msg, "decision": "block", "reason": msg})
+            except Exception as exc:
+                traceback.print_exc(file=sys.stderr)
+                sys.stderr.flush()
+                if identity == "@admin":
+                    detail = f"{type(exc).__name__}: {exc}"
+                    self.send(500, {"error": detail, "decision": "block", "reason": detail})
+                else:
+                    self.send(500, {"decision": "block", "reason": "Guardian internal error; failing closed"})
 
     return Handler
 

@@ -42,8 +42,20 @@ def api_request(port: int, token: str, path: str, body: dict | None = None, time
         data = json.dumps(body).encode("utf-8")
         method = "POST"
     req = Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
-    with urlopen(req, timeout=timeout) as resp:
-        return json.load(resp)
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            return json.load(resp)
+    except HTTPError as exc:
+        detail = ""
+        try:
+            payload = json.loads(exc.read().decode("utf-8", errors="replace"))
+            if isinstance(payload, dict):
+                detail = str(payload.get("error") or payload.get("reason") or "")
+        except Exception:
+            pass
+        if detail:
+            raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
+        raise
 
 
 def format_action_summary(approval: dict) -> tuple[str, str]:
@@ -409,13 +421,25 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
 
     def open_unlocked_console():
         if not manage.is_healthy(port):
-            manage.start_service(cfg=cfg, port=port, open_browser=False)
+            rc = manage.start_service(cfg=cfg, port=port, open_browser=False)
+            if rc != 0 or not manage.is_healthy(port):
+                lf = manage.log_file(state_dir)
+                tail = ""
+                if lf.exists():
+                    tail = "\n".join(lf.read_text(encoding="utf-8", errors="replace").splitlines()[-8:])
+                messagebox.showerror(
+                    "Guardian Service Not Running",
+                    f"Could not start Guardian on http://127.0.0.1:{port}.\n\n"
+                    + (f"Recent log:\n{tail}" if tail else "Run `bash guardian.sh logs` to inspect startup errors."),
+                )
+                return
         manage.open_dashboard(port, state_dir=state_dir)
 
     def add_folder_dialog():
         folder = filedialog.askdirectory(title="Select a project folder to protect", mustexist=True)
         if not folder:
             return
+        folder = str(folder)
         win = tk.Toplevel(root)
         win.title("Connect Agents to Folder")
         win.configure(bg=BG)

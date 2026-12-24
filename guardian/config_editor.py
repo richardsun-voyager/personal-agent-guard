@@ -14,30 +14,41 @@ from . import toml_compat as tomllib
 
 
 def _atomic_write_private(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    except OSError as exc:
+        raise ValueError(f"Cannot write configuration file {path}: {exc}") from exc
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(text)
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+    except OSError as exc:
+        raise ValueError(f"Cannot save configuration file {path}: {exc}") from exc
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
 
 
 def _backup(path: Path) -> Path:
-    fd, name = tempfile.mkstemp(prefix=f"{path.name}.backup-", dir=path.parent)
-    os.close(fd)
-    shutil.copyfile(path, name)
-    os.chmod(name, 0o600)
-    return Path(name)
+    try:
+        fd, name = tempfile.mkstemp(prefix=f"{path.name}.backup-", dir=path.parent)
+        os.close(fd)
+        shutil.copyfile(path, name)
+        os.chmod(name, 0o600)
+        return Path(name)
+    except OSError as exc:
+        raise ValueError(f"Cannot create backup of {path}: {exc}") from exc
 
 
 def validate_project_directory(raw_path: str) -> Path:
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise ValueError("Project folder path is required")
-    path = Path(raw_path.strip()).expanduser().resolve(strict=True)
+    try:
+        path = Path(raw_path.strip()).expanduser().resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"Folder does not exist or cannot be accessed: {raw_path} ({exc})") from exc
     if not path.is_dir():
         raise ValueError(f"Folder does not exist or is not a directory: {path}")
     if path == Path(path.anchor) or path == Path.home().resolve():
@@ -71,7 +82,14 @@ def _replace_or_insert_key_in_section(text: str, section_header: str, key: str, 
             in_section = stripped == section_header
             continue
         if in_section and re.match(rf"^{re.escape(key)}\s*=", stripped):
-            lines[idx] = f"{key} = {value_literal}\n"
+            end_idx = idx + 1
+            rhs = stripped.split("=", 1)[1].strip()
+            if rhs.startswith("[") and "]" not in rhs:
+                while end_idx < len(lines) and "]" not in lines[end_idx]:
+                    end_idx += 1
+                if end_idx < len(lines):
+                    end_idx += 1
+            lines[idx:end_idx] = [f"{key} = {value_literal}\n"]
             return "".join(lines)
     if in_section:
         lines.insert(section_end, f"{key} = {value_literal}\n")
@@ -102,7 +120,12 @@ def add_project(
 ) -> tuple[str, Path, bool]:
     """Add a protected project folder and grant it to selected (or all) configured clients."""
     resolved_dir = validate_project_directory(root)
-    original = config_path.read_text(encoding="utf-8")
+    if not config_path.exists():
+        raise ValueError(f"Guardian configuration file not found: {config_path}. Restart Guardian from its current folder.")
+    try:
+        original = config_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Cannot read Guardian configuration file {config_path}: {exc}") from exc
     data = tomllib.loads(original)
     updated = original
     changed = False

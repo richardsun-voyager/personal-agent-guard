@@ -67,10 +67,16 @@ def ensure_venv(install_root: Path) -> Path:
     py = install_root / ".venv/bin/python"
     if not py.exists():
         try:
-            venv.EnvBuilder(with_pip=False).create(install_root / ".venv")
+            venv.EnvBuilder(symlinks=(os.name != "nt"), with_pip=False).create(install_root / ".venv")
         except (OSError, subprocess.SubprocessError):
             py = Path(sys.executable)
-    subprocess.run([str(py), "-c", "import sys; assert sys.version_info >= (3, 9)"], check=True)
+    if not py.exists() or subprocess.run(
+        [str(py), "-c", "import sys; assert sys.version_info >= (3, 9)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode != 0:
+        py = Path(sys.executable)
+        subprocess.run([str(py), "-c", "import sys; assert sys.version_info >= (3, 9)"], check=True)
     return py
 
 
