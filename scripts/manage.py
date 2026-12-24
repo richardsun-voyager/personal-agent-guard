@@ -84,13 +84,19 @@ def guardian_python() -> Path:
     return Path(sys.executable)
 
 
-def is_healthy(port: int = DEFAULT_PORT, timeout: float = 1.5) -> bool:
+def health_info(port: int = DEFAULT_PORT, timeout: float = 1.5) -> dict | None:
     try:
         with urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as resp:
             data = json.load(resp)
-            return bool(data.get("ok"))
+            if isinstance(data, dict) and data.get("ok"):
+                return data
     except (URLError, OSError, ValueError):
-        return False
+        return None
+    return None
+
+
+def is_healthy(port: int = DEFAULT_PORT, timeout: float = 1.5) -> bool:
+    return health_info(port, timeout=timeout) is not None
 
 
 def wait_for_health(port: int = DEFAULT_PORT, seconds: float = 8.0) -> bool:
@@ -232,7 +238,15 @@ def start_service(
             cwd=ROOT,
         )
 
-    if is_healthy(port):
+    existing_health = health_info(port)
+    if existing_health:
+        running_root = existing_health.get("root")
+        if running_root and Path(running_root).resolve() != ROOT.resolve():
+            print(f"Replacing older Guardian running from {running_root}...")
+            stop_service(cfg=resolved_cfg, port=port)
+            existing_health = health_info(port)
+
+    if existing_health:
         print(f"Guardian is already running at http://127.0.0.1:{port}")
     else:
         started_via_service = False
@@ -329,6 +343,18 @@ def stop_service(*, cfg: Path | None = None, port: int = DEFAULT_PORT) -> int:
             except OSError:
                 pass
         pf.unlink(missing_ok=True)
+
+    # Also stop a Guardian instance started from another folder/checkout if /health reports its PID.
+    info = health_info(port)
+    if info and isinstance(info.get("pid"), int) and process_is_guardian(info["pid"]):
+        try:
+            os.kill(info["pid"], signal.SIGTERM)
+            deadline = time.time() + 5.0
+            while time.time() < deadline and is_healthy(port, timeout=0.5):
+                time.sleep(0.15)
+            stopped_any = True
+        except OSError:
+            pass
 
     if is_healthy(port):
         print(

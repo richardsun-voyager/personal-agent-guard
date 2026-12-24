@@ -5,6 +5,7 @@ import hmac
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import secrets
 import sys
@@ -25,6 +26,13 @@ def handler_for(guardian):
     sessions = {}
     tickets = {}
     auth_lock = threading.Lock()
+    app_root = str(Path(__file__).resolve().parents[1])
+    dashboard_dir = Path(__file__).parent / "dashboard"
+    cached_assets = {}
+    for asset_name in ("index.html", "app.js", "style.css"):
+        asset_path = dashboard_dir / asset_name
+        if asset_path.is_file():
+            cached_assets[asset_name] = asset_path.read_text(encoding="utf-8")
 
     def issue_session_cookie():
         with auth_lock:
@@ -49,10 +57,12 @@ def handler_for(guardian):
             return
 
         def send(self, status, body, content_type="application/json", extra=None):
-            raw = json.dumps(body).encode() if content_type == "application/json" else body.encode()
+            self.close_connection = True
+            raw = json.dumps(body).encode("utf-8") if content_type.startswith("application/json") else body.encode("utf-8")
             self.send_response(status)
             for name, value in {
                 "Content-Type": content_type, "Content-Length": str(len(raw)),
+                "Connection": "close",
                 "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                 "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'",
                 **(extra or {}),
@@ -60,6 +70,7 @@ def handler_for(guardian):
                 self.send_header(name, value)
             self.end_headers()
             self.wfile.write(raw)
+            self.wfile.flush()
 
         def identity(self):
             token = self.headers.get("Authorization", "").removeprefix("Bearer ")
@@ -88,54 +99,84 @@ def handler_for(guardian):
             return origin is None or origin in {f"http://127.0.0.1:{self.server.server_port}", f"http://localhost:{self.server.server_port}"}
 
         def do_GET(self):
-            if not self.valid_host():
-                return self.send(403, {"error": "Invalid Host"})
-            parsed = urlparse(self.path)
-            if parsed.path == "/health":
-                return self.send(200, {"ok": True, "service": "agent-guardian", "schema_version": 1, "mode": guardian.mode})
-            if parsed.path == "/unlock":
-                query = parse_qs(parsed.query)
-                raw_ticket = (query.get("ticket") or [""])[0]
-                valid = False
-                if raw_ticket:
-                    with auth_lock:
-                        now = time.time()
-                        for key in list(tickets):
-                            if tickets[key] < now:
-                                tickets.pop(key, None)
-                        exp = tickets.pop(raw_ticket, None)
-                        valid = exp is not None and exp > now
-                headers = {"Location": "/"}
-                if valid:
-                    headers["Set-Cookie"] = issue_session_cookie()
-                return self.send(302, "", "text/plain", extra=headers)
-            assets = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"), "/style.css": ("style.css", "text/css")}
-            if parsed.path in assets:
-                name, mime = assets[parsed.path]
-                return self.send(200, (Path(__file__).parent / "dashboard" / name).read_text(), mime)
-            identity = self.identity()
-            if identity != "@admin":
-                return self.send(403, {"error": "Dashboard authorization required"})
-            if parsed.path == "/v1/status":
-                return self.send(200, guardian.snapshot())
-            if parsed.path == "/v1/approvals":
-                return self.send(200, guardian.snapshot()["approvals"])
-            if parsed.path == "/v1/events":
-                query = parse_qs(parsed.query)
-                with guardian.lock:
-                    return self.send(200, guardian.store.events(query.get("client", [None])[0]))
-            if parsed.path == "/v1/stream":
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                # Short bounded streams reconnect automatically, avoiding unlimited idle threads.
-                self.wfile.write(("data: " + json.dumps(guardian.snapshot()) + "\n\nretry: 3000\n\n").encode())
-                self.wfile.flush()
-                self.close_connection = True
-                return
-            self.send(404, {"error": "not_found"})
+            self.close_connection = True
+            try:
+                if not self.valid_host():
+                    return self.send(403, {"error": "Invalid Host"})
+                parsed = urlparse(self.path)
+                if parsed.path == "/health":
+                    return self.send(
+                        200,
+                        {
+                            "ok": True,
+                            "service": "agent-guardian",
+                            "schema_version": 1,
+                            "mode": guardian.mode,
+                            "pid": os.getpid(),
+                            "root": app_root,
+                        },
+                    )
+                if parsed.path == "/unlock":
+                    query = parse_qs(parsed.query)
+                    raw_ticket = (query.get("ticket") or [""])[0]
+                    valid = False
+                    if raw_ticket:
+                        with auth_lock:
+                            now = time.time()
+                            for key in list(tickets):
+                                if tickets[key] < now:
+                                    tickets.pop(key, None)
+                            exp = tickets.pop(raw_ticket, None)
+                            valid = exp is not None and exp > now
+                    headers = {"Location": "/"}
+                    if valid:
+                        headers["Set-Cookie"] = issue_session_cookie()
+                    return self.send(302, "", "text/plain; charset=utf-8", extra=headers)
+                assets = {
+                    "/": ("index.html", "text/html; charset=utf-8"),
+                    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+                    "/style.css": ("style.css", "text/css; charset=utf-8"),
+                }
+                if parsed.path in assets:
+                    name, mime = assets[parsed.path]
+                    asset_path = dashboard_dir / name
+                    try:
+                        text = asset_path.read_text(encoding="utf-8")
+                    except OSError:
+                        text = cached_assets.get(name, "")
+                        if not text:
+                            return self.send(500, {"error": f"Dashboard asset missing: {name}"})
+                    return self.send(200, text, mime)
+                identity = self.identity()
+                if identity != "@admin":
+                    return self.send(403, {"error": "Dashboard authorization required"})
+                if parsed.path == "/v1/status":
+                    return self.send(200, guardian.snapshot())
+                if parsed.path == "/v1/approvals":
+                    return self.send(200, guardian.snapshot()["approvals"])
+                if parsed.path == "/v1/events":
+                    query = parse_qs(parsed.query)
+                    with guardian.lock:
+                        return self.send(200, guardian.store.events(query.get("client", [None])[0]))
+                if parsed.path == "/v1/stream":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    # Short bounded streams reconnect automatically, avoiding unlimited idle threads.
+                    self.wfile.write(("data: " + json.dumps(guardian.snapshot()) + "\n\nretry: 3000\n\n").encode("utf-8"))
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                self.send(404, {"error": "not_found"})
+            except Exception as exc:
+                traceback.print_exc(file=sys.stderr)
+                sys.stderr.flush()
+                try:
+                    self.send(500, {"error": f"Guardian GET error: {type(exc).__name__}: {exc}"})
+                except OSError:
+                    pass
 
         def do_POST(self):
             self.close_connection = True
