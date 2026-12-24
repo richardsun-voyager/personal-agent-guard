@@ -13,19 +13,46 @@ A local, zero-dependency desktop security console and policy guardrail for AI co
 - **Fixed-Location Desktop App**: `bash install-app.sh` installs Guardian into `~/.local/share/agent-guardian-app` (Linux app menu) or `~/Applications/Personal AI Guardian.app` (macOS) so moving or deleting your Downloads folder never breaks agent hooks.
 - **Offline Local Safety Digest, Local Ollama & Ollama Cloud**: Run an instant zero-API-key **Local Instant Digest** right out of the box, connect to private on-device **Local Ollama** (`127.0.0.1:11434`), or run **Ollama Cloud** (`glm-5.3-flash`) trajectory analysis from the console or CLI.
 
-## Quick Start (Linux & macOS, Python 3.9+ — works with system Python)
+## Quick Start (2 Steps — Linux & macOS, Python 3.9+, Offline)
 
-### Option A — Install as a Desktop App (Recommended)
+No `pip install` or external packages required—Guardian runs on the Python standard library.
+
+### Step 1 — Install the environment
 
 ```bash
-cd agent_guardrail_personal_app
-bash install-app.sh --launch
+cd personal-agent-guard   # or agent_guardrail_personal_app
+bash install.sh --yes
 ```
 
-- On first launch, pick your first project folder using the native folder picker.
-- Use **+ Protect Folder** in the desktop app or web console (`http://127.0.0.1:8765`) to add folders and install hooks with your mouse.
+- Sets up Guardian's local Python environment and private credentials (`~/.local/state/agent-guardian/tokens/`).
+- Automatically creates a default protected workspace at **`~/guardian-workspace`** if you don't specify a folder.
+- Want to point to a specific project right away? Pass `--project`:
+  ```bash
+  bash install.sh --yes --project "/path/to/your/project"
+  ```
 
-### Option B — Per-Agent Guided Setup Scripts
+### Step 2 — Start the service & open the web console
+
+```bash
+bash start.sh
+```
+
+- Starts Guardian locally at **`http://127.0.0.1:8765`** and opens the unlocked web console in your browser.
+- If you skipped Step 1 (or removed `config/guardian.local.toml`), `bash start.sh` automatically creates `~/guardian-workspace` and a ready-to-use config before starting.
+
+### Step 3 — Connect your AI agent to a project folder
+
+1. Open the **Agents & Policies** tab in the web console (`http://127.0.0.1:8765`).
+2. Under **Protected Folders**, enter your project path (e.g. `~/projects/my-app`), check the agents you use (**Codex**, **Claude Code**, **OpenCode**), and click **+ Protect Folder**.
+3. Restart your agent inside that project folder:
+   - **Codex CLI:** run `/hooks` once inside Codex to trust Guardian's hooks, then ask Codex to run `pwd`.
+   - **Claude Code / OpenCode:** restart in the folder and ask it to list files.
+4. Confirm the tool call appears in the **Overview & Feed** tab (and check the **Protection Health Check** panel).
+
+<details>
+<summary>Alternative: Per-agent CLI setup scripts & Optional Desktop Window</summary>
+
+#### Per-Agent CLI Setup Scripts
 
 | Agent | Command |
 |---|---|
@@ -35,6 +62,17 @@ bash install-app.sh --launch
 | **Hermes** | `bash setup/setup-hermes.sh` |
 | **OpenClaw** | `bash setup/setup-openclaw.sh` |
 | **DeepSeek Harness (DSH)** | `bash setup/setup-deepseek-harness.sh` |
+
+#### Optional: Native Desktop Window / OS App Launcher
+
+If you also want a compact desktop companion window (or a macOS `~/Applications` / Linux app-menu shortcut):
+
+```bash
+bash launch-app.sh          # open the companion window from this folder
+bash install-app.sh         # copy Guardian into ~/Applications (macOS) or ~/.local/share (Linux)
+```
+
+</details>
 
 ## Everyday Controls
 

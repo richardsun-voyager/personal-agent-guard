@@ -148,41 +148,16 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
     root.geometry("560x640")
     root.minsize(500, 540)
 
-    # First-run setup via native folder picker + auto-detected agent hook setup.
+    # Auto-create default ~/guardian-workspace on first run so Guardian starts immediately
+    # without blocking on a folder picker (users can add real repos anytime via + Protect Folder).
     if not cfg.exists():
-        root.withdraw()
-        picked = filedialog.askdirectory(
-            title="Personal AI Guardian — Choose your first project folder to protect",
-            mustexist=True,
-        )
-        if not picked:
-            messagebox.showinfo(
-                "Setup Cancelled",
-                "No folder was selected. Launch Personal AI Guardian again whenever you're ready to protect a folder.",
-            )
-            root.destroy()
-            return 0
         try:
-            from .health_check import detect_installed_agents, repair_project_hooks
-
-            proj = setup_agent.installer.project_path(picked)
-            setup_agent.ensure_project_and_client(cfg, [proj], "claude-code")
-            _, init_state_dir = setup_agent.ensure_runtime(cfg)
-            detected = detect_installed_agents()
-            auto_agents = [slug for slug in ("claude-code", "codex", "opencode") if detected.get(slug, {}).get("installed")]
-            if not auto_agents:
-                auto_agents = ["claude-code", "codex"]
-            hook_res = repair_project_hooks(proj, auto_agents, init_state_dir)
-            summary = "\n".join(f"• {k}: {v}" for k, v in hook_res.items())
-            messagebox.showinfo(
-                "First Folder Protected",
-                f"Protected folder configured:\n{proj}\n\nAgent hooks installed:\n{summary}",
-            )
+            manage.ensure_default_config(cfg)
+            setup_agent.ensure_runtime(cfg)
         except Exception as exc:
             messagebox.showerror("Setup Error", str(exc))
             root.destroy()
             return 1
-        root.deiconify()
 
     state_dir = manage.state_dir_for(cfg)
     if not manage.is_healthy(port):

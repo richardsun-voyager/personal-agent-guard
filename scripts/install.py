@@ -48,6 +48,14 @@ def confirm(message):
     return input(f"{message} [y/N] ").strip().lower() in {"y", "yes"}
 
 
+def default_workspace_path(home=None):
+    """Return and ensure the default ~/guardian-workspace directory."""
+    base_home = Path(home).expanduser().resolve() if home else Path.home().resolve()
+    workspace = base_home / "guardian-workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    return workspace.resolve()
+
+
 def project_path(value):
     path = Path(value).expanduser().resolve(strict=True)
     if not path.is_dir():
@@ -225,12 +233,14 @@ def main():
     if any(c in str(ROOT) for c in "\n\r\0"):
         parser.error("The checkout path cannot contain line breaks")
     if not args.project:
-        if args.yes:
-            parser.error("--yes requires at least one --project folder")
-        print("Choose a folder where your agents work. You can add more folders later.")
-        args.project = [input("Protected project folder: ").strip()]
-        if not args.project[0]:
-            parser.error("A protected folder is required")
+        default_ws = default_workspace_path()
+        if args.yes or not sys.stdin.isatty():
+            args.project = [str(default_ws)]
+            print(f"Using default workspace: {default_ws}")
+        else:
+            print(f"Choose a folder where your agents work, or press Enter to use the default ({default_ws}).")
+            entered = input(f"Protected project folder [{default_ws}]: ").strip()
+            args.project = [entered or str(default_ws)]
     projects = list(dict.fromkeys(project_path(p) for p in args.project))
     config = ROOT / "config/guardian.local.toml"
     ensure_config(config, projects)
@@ -275,7 +285,7 @@ def main():
             merge(project, python, state_dir)
     print("\nSetup complete. Keep this checkout in its current location.")
     if not background:
-        print("Start Guardian and leave this terminal running:\n  " + shlex.quote(str(runner)))
+        print("Next step — start Guardian and open the web console:\n  bash start.sh")
     print("Dashboard: http://127.0.0.1:8765")
     print("To display your dashboard login token locally:\n  " + shlex.join(["cat", str(state_dir / "tokens/dashboard")]))
     integration_summary(selected, detected)

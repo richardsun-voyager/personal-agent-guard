@@ -204,6 +204,31 @@ class EasySetupAndManagerTests(unittest.TestCase):
                 self.assertEqual(stop_rc, 0)
                 self.assertFalse(self.manage.is_healthy(port))
 
+    def test_start_service_auto_creates_default_workspace_when_unconfigured(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        fake_home = self.base / "home_auto"
+        fake_home.mkdir()
+        auto_cfg = self.base / "auto.local.toml"
+        self.assertFalse(auto_cfg.exists())
+
+        with patch.object(Path, "home", return_value=fake_home), \
+                patch.dict(os.environ, {"HOME": str(fake_home)}), \
+                patch.object(self.manage, "guardian_python", return_value=Path(sys.executable)), \
+                patch.object(self.manage, "has_systemd_service", return_value=False), \
+                patch.object(self.manage, "has_launchd_service", return_value=False), \
+                patch.object(self.manage, "copy_to_clipboard", return_value=False):
+            try:
+                rc = self.manage.start_service(cfg=auto_cfg, port=port, open_browser=False)
+                self.assertEqual(rc, 0)
+                self.assertTrue((fake_home / "guardian-workspace").is_dir())
+                self.assertTrue(auto_cfg.is_file())
+                self.assertTrue(self.manage.is_healthy(port))
+            finally:
+                self.manage.stop_service(cfg=auto_cfg, port=port)
+
 
 if __name__ == "__main__":
     unittest.main()

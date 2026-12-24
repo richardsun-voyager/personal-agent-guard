@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -28,8 +29,29 @@ DEFAULT_PORT = 8765
 def config_path(explicit: str | None = None) -> Path:
     if explicit:
         return Path(explicit).expanduser().resolve()
-    local = ROOT / "config/guardian.local.toml"
-    return local if local.exists() else ROOT / "config/guardian.toml"
+    return ROOT / "config/guardian.local.toml"
+
+
+def _load_installer():
+    spec = importlib.util.spec_from_file_location("guardian_manage_inst", ROOT / "scripts/install.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def ensure_default_config(cfg: Path, project: str | None = None) -> tuple[Path, bool]:
+    """Create guardian.local.toml with a default ~/guardian-workspace if not configured yet."""
+    if cfg.exists():
+        return cfg, False
+    inst = _load_installer()
+    if project:
+        ws = inst.project_path(project)
+    else:
+        ws = inst.default_workspace_path()
+        print(f"No workspace specified — created default workspace: {ws}")
+    inst.write_private(cfg, inst.configuration([ws]))
+    print(f"Created Guardian configuration: {cfg}")
+    return cfg, True
 
 
 def load_config_data(cfg: Path) -> dict:
@@ -182,16 +204,11 @@ def start_service(
     open_browser: bool = True,
     show_token: bool = False,
     foreground: bool = False,
+    project: str | None = None,
 ) -> int:
     resolved_cfg = cfg or config_path()
     if not resolved_cfg.exists():
-        print("Guardian is not configured yet.")
-        print("Run one of these first:")
-        print("  bash install.sh                       (guided first-time setup)")
-        print("  bash setup/setup-claude.sh            (setup for Claude Code)")
-        print("  bash setup/setup-codex.sh             (setup for Codex)")
-        print("  bash setup/setup-opencode.sh          (setup for OpenCode)")
-        return 1
+        ensure_default_config(resolved_cfg, project=project)
 
     state_dir = state_dir_for(resolved_cfg)
     py = guardian_python()
@@ -444,6 +461,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command")
 
     p_start = sub.add_parser("start", help="Start Guardian and open the dashboard")
+    p_start.add_argument("--project", default=None, help="Optional workspace folder (defaults to ~/guardian-workspace if unconfigured)")
     p_start.add_argument("--no-browser", action="store_true", help="Do not launch a web browser")
     p_start.add_argument("--show-token", action="store_true", help="Print the dashboard login token")
     p_start.add_argument("--foreground", action="store_true", help="Run in the foreground terminal")
@@ -470,6 +488,7 @@ def main(argv: list[str] | None = None) -> int:
             open_browser=not args.no_browser,
             show_token=args.show_token,
             foreground=args.foreground,
+            project=args.project,
         )
     if args.command == "stop":
         return stop_service(cfg=cfg, port=args.port)
