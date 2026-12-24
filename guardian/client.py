@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import socket
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 import uuid
@@ -27,8 +28,15 @@ def post(agent, path, payload, *, timeout_seconds=None):
     request = Request(base + path, data=json.dumps({"schema_version": 1, "instance_id": instance, **payload}).encode(),
                       headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"}, method="POST")
     timeout = float(timeout_seconds) if timeout_seconds is not None else float(os.environ.get("GUARDIAN_TIMEOUT_SECONDS", "5"))
-    with urlopen(request, timeout=timeout) as response:
-        return json.load(response)
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+    except HTTPError:
+        raise
+    except (URLError, ConnectionRefusedError) as exc:
+        raise RuntimeError(
+            "Personal AI Guardian is not running — launch it from your Applications menu or run 'bash start.sh'"
+        ) from exc
 
 
 def evaluate(agent, payload):

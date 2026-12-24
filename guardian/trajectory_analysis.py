@@ -22,6 +22,8 @@ from .storage import redact
 
 DEFAULT_MODEL = "glm-5.3-flash"
 DEFAULT_BASE_URL = "https://ollama.com"
+LOCAL_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+DEFAULT_LOCAL_MODEL = "llama3.2"
 DEFAULT_PERIOD = "24h"
 DEFAULT_DB_PATH = Path("~/.local/state/agent-guardian/guardian.sqlite3")
 DEFAULT_TIMEOUT_SECONDS = 60.0
@@ -279,6 +281,14 @@ def _extract_response_text(payload: dict[str, Any]) -> str:
     raise RuntimeError("Ollama Cloud response did not contain analysis text")
 
 
+def is_local_ollama_url(base_url: str) -> bool:
+    try:
+        parsed = urlparse((base_url or "").strip())
+        return parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}
+    except ValueError:
+        return False
+
+
 def call_ollama_cloud(
     prompt: str,
     *,
@@ -289,17 +299,18 @@ def call_ollama_cloud(
     system_prompt: str = SYSTEM_PROMPT,
     opener: Callable[..., Any] = urlopen,
 ) -> str:
-    """Send a non-streaming text-analysis request to Ollama Cloud /api/chat."""
-    cleaned_key = (api_key or "").strip()
-    if cleaned_key.lower() in PLACEHOLDER_API_KEYS:
-        raise ValueError(
-            "OLLAMA_API_KEY is not configured. Copy .envexample to .env and set OLLAMA_API_KEY "
-            "(or export OLLAMA_API_KEY in your environment)."
-        )
+    """Send a non-streaming text-analysis request to Ollama Cloud or local Ollama /api/chat."""
     cleaned_base = (base_url or DEFAULT_BASE_URL).strip().rstrip("/")
     parsed = urlparse(cleaned_base)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError(f"Invalid Ollama base URL: {base_url!r}")
+    local_mode = is_local_ollama_url(cleaned_base)
+    cleaned_key = (api_key or "").strip()
+    if not local_mode and cleaned_key.lower() in PLACEHOLDER_API_KEYS:
+        raise ValueError(
+            "OLLAMA_API_KEY is not configured. Copy .envexample to .env and set OLLAMA_API_KEY "
+            "(or switch provider to Local Instant Digest or Local Ollama)."
+        )
     endpoint = cleaned_base if cleaned_base.endswith("/api/chat") else f"{cleaned_base}/api/chat"
 
     body = json.dumps(
@@ -313,14 +324,17 @@ def call_ollama_cloud(
         }
     ).encode("utf-8")
 
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if cleaned_key and cleaned_key.lower() not in PLACEHOLDER_API_KEYS:
+        headers["Authorization"] = f"Bearer {cleaned_key}"
+
     request = Request(
         endpoint,
         data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {cleaned_key}",
-            "Accept": "application/json",
-        },
+        headers=headers,
         method="POST",
     )
 
@@ -329,12 +343,14 @@ def call_ollama_cloud(
             data = json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"Ollama Cloud HTTP {exc.code}: {detail or exc.reason}") from exc
+        label = "Local Ollama" if local_mode else "Ollama Cloud"
+        raise RuntimeError(f"{label} HTTP {exc.code}: {detail or exc.reason}") from exc
     except URLError as exc:
-        raise RuntimeError(f"Could not reach Ollama Cloud at {endpoint}: {exc.reason}") from exc
+        label = "Local Ollama" if local_mode else "Ollama Cloud"
+        raise RuntimeError(f"Could not reach {label} at {endpoint}: {exc.reason}") from exc
 
     if not isinstance(data, dict):
-        raise RuntimeError("Unexpected non-object JSON response from Ollama Cloud")
+        raise RuntimeError("Unexpected non-object JSON response from Ollama")
     return _extract_response_text(data)
 
 

@@ -8,6 +8,7 @@ let activeDecision = ""
 let searchQuery = ""
 let groupBySession = false
 let analysisModelTouched = false
+let analysisProviderTouched = false
 let lastAnalysisText = ""
 let toastTimer = null
 const expandedEvents = new Set()
@@ -94,22 +95,47 @@ function summarizeAction(action) {
 function extractPreview(action) {
   if (!action || typeof action !== "object") return null
   const args = action.arguments || {}
-  if (typeof args.command === "string" && args.command.trim()) {
-    return { label: "Shell command", text: args.command }
-  }
-  if (typeof args.content === "string" && args.content.length) {
-    return { label: "File content preview", text: args.content }
-  }
   if (typeof args.patch === "string" && args.patch.length) {
-    return { label: "Patch preview", text: args.patch }
+    return { label: "Patch diff preview", text: args.patch, isDiff: true }
   }
   if (typeof args.patchText === "string" && args.patchText.length) {
-    return { label: "Patch preview", text: args.patchText }
+    return { label: "Patch diff preview", text: args.patchText, isDiff: true }
+  }
+  if (typeof args.command === "string" && args.command.trim()) {
+    const isPatch = args.command.includes("*** Begin Patch") || args.command.includes("*** Update File:") || args.command.includes("+++ ")
+    return { label: isPatch ? "Patch diff preview" : "Shell command", text: args.command, isDiff: isPatch }
+  }
+  if (typeof args.content === "string" && args.content.length) {
+    return { label: "File content preview", text: args.content, isDiff: false }
+  }
+  if (typeof args.new_string === "string" && args.new_string.length) {
+    const oldStr = typeof args.old_string === "string" ? args.old_string : ""
+    const lines = [
+      ...oldStr.split("\n").filter((l, i, arr) => !(arr.length === 1 && l === "")).map((l) => `-${l}`),
+      ...args.new_string.split("\n").map((l) => `+${l}`),
+    ]
+    return { label: "Edit diff preview", text: lines.join("\n"), isDiff: true }
   }
   if (typeof args.url === "string" && args.url.length) {
-    return { label: "Target URL", text: `${args.method || "GET"} ${args.url}` }
+    return { label: "Target URL", text: `${args.method || "GET"} ${args.url}`, isDiff: false }
   }
   return null
+}
+
+function buildDiffBlock(text) {
+  const pre = node("pre", undefined, "code-block diff-block")
+  for (const line of String(text).split("\n")) {
+    let cls = "diff-line"
+    if (line.startsWith("*** ") || line.startsWith("@@") || line.startsWith("diff ")) {
+      cls = "diff-line diff-meta"
+    } else if (line.startsWith("+") && !line.startsWith("+++")) {
+      cls = "diff-line diff-add"
+    } else if (line.startsWith("-") && !line.startsWith("---")) {
+      cls = "diff-line diff-del"
+    }
+    pre.append(node("span", line, cls))
+  }
+  return pre
 }
 
 function switchTab(name) {
@@ -194,6 +220,125 @@ function renderKpis(data) {
       return card
     }),
   )
+}
+
+function renderPauseAndPresetBanners(data) {
+  const pauseBanner = el("pause-banner")
+  if (pauseBanner) {
+    if (data.mode !== "paused") {
+      pauseBanner.hidden = true
+      pauseBanner.replaceChildren()
+    } else {
+      pauseBanner.hidden = false
+      const textCol = node("div", undefined, "alert-banner-text")
+      const row = node("div", undefined, "approval-badges")
+      row.append(node("span", "GUARDIAN PAUSED — BLOCKING ALL TOOL CALLS", "decision-badge badge-block"))
+      if (data.mode_until) {
+        const cd = node("span", formatRemaining(data.mode_until), "approval-countdown")
+        cd.dataset.expires = String(data.mode_until)
+        row.append(cd)
+      }
+      textCol.append(
+        row,
+        node("span", "Every agent tool call is currently denied. Click Resume Normal when ready.", "alert-banner-detail"),
+      )
+      const resumeBtn = node("button", "Resume Normal Protection", "btn btn-approve btn-sm")
+      resumeBtn.type = "button"
+      resumeBtn.addEventListener("click", async () => {
+        try {
+          await api("/v1/mode", { mode: "normal" })
+          showToast("Protection mode resumed to Normal")
+          render(await api("/v1/status"))
+        } catch (error) {
+          showToast(error.message, true)
+        }
+      })
+      pauseBanner.replaceChildren(textCol, resumeBtn)
+    }
+  }
+
+  const presetBanner = el("preset-banner")
+  if (presetBanner) {
+    const preset = data.preset || "balanced"
+    const meta = (data.presets || {})[preset]
+    if (preset === "balanced" || !meta) {
+      presetBanner.hidden = true
+      presetBanner.replaceChildren()
+    } else {
+      presetBanner.hidden = false
+      const textCol = node("div", undefined, "alert-banner-text")
+      const row = node("div", undefined, "approval-badges")
+      row.append(
+        node("span", `PRESET: ${meta.label.toUpperCase()}`, `decision-badge ${preset === "everyday" ? "badge-review" : "badge-neutral"}`),
+      )
+      textCol.append(row, node("span", meta.warning, "alert-banner-detail"))
+      const resetBtn = node("button", "Switch to Balanced", "btn btn-ghost btn-sm")
+      resetBtn.type = "button"
+      resetBtn.addEventListener("click", async () => {
+        try {
+          await api("/v1/preset", { preset: "balanced" })
+          showToast("Switched preset back to Balanced")
+          render(await api("/v1/status"))
+        } catch (error) {
+          showToast(error.message, true)
+        }
+      })
+      presetBanner.replaceChildren(textCol, resetBtn)
+    }
+  }
+
+  const grantsBanner = el("grants-banner")
+  if (grantsBanner) {
+    const grants = data.scoped_grants || []
+    if (!grants.length) {
+      grantsBanner.hidden = true
+      grantsBanner.replaceChildren()
+    } else {
+      grantsBanner.hidden = false
+      const head = node("div", undefined, "grants-banner-head")
+      head.append(
+        node("span", `${grants.length} Active Temporary Scoped Grant${grants.length > 1 ? "s" : ""} (sensitive & suspicious actions still stop for review)`, "urgent-banner-title"),
+      )
+      const revokeAll = node("button", "Revoke All", "btn btn-reject btn-sm")
+      revokeAll.type = "button"
+      revokeAll.addEventListener("click", async () => {
+        try {
+          await api("/v1/grants/revoke-all", {})
+          showToast("Revoked all temporary scoped grants")
+          render(await api("/v1/status"))
+        } catch (error) {
+          showToast(error.message, true)
+        }
+      })
+      head.append(revokeAll)
+
+      const list = node("div", undefined, "grants-list")
+      for (const grant of grants) {
+        const item = node("div", undefined, "grant-pill")
+        const cd = node("span", formatRemaining(grant.expires), "approval-countdown")
+        cd.dataset.expires = String(grant.expires)
+        item.append(
+          node("span", grant.client, "chip"),
+          node("span", grant.label, "grant-label"),
+          cd,
+        )
+        const rm = node("button", "Revoke", "btn btn-ghost btn-sm")
+        rm.type = "button"
+        rm.addEventListener("click", async () => {
+          try {
+            await api(`/v1/grants/${grant.id}/revoke`, {})
+            showToast(`Revoked grant: ${grant.label}`)
+            render(await api("/v1/status"))
+          } catch (error) {
+            showToast(error.message, true)
+          }
+        })
+        item.append(rm)
+        list.append(item)
+      }
+      grantsBanner.replaceChildren(head, list)
+    }
+  }
 }
 
 function renderUrgentBanner(data) {
@@ -421,6 +566,10 @@ function buildEventRow(event) {
     const sev = decision?.static_analysis?.max_severity
     left.append(node("span", badge, sev === "critical" ? "chip chip-risk" : "chip chip-warn"))
   }
+  if (decision?.auto_allow_source) {
+    const label = decision.auto_allow_source.startsWith("scoped_grant:") ? "SCOPED GRANT" : "EVERYDAY PRESET"
+    left.append(node("span", label, "chip chip-warn"))
+  }
 
   const headline = summarizeAction(event.body?.action) || event.body?.native_tool_name || event.kind
   left.append(node("span", headline, "action-headline"))
@@ -432,6 +581,36 @@ function buildEventRow(event) {
 
   if (decision?.reason) {
     row.append(node("div", decision.reason, "event-reason"))
+  }
+
+  if (Array.isArray(decision?.warnings) && decision.warnings.length) {
+    for (const w of decision.warnings) {
+      row.append(node("div", `⚠ ${w}`, "event-warning"))
+    }
+  }
+
+  if (decision?.unprotected_cwd) {
+    const recoverRow = node("div", undefined, "event-recover")
+    const protectBtn = node("button", `+ Protect Folder (${decision.unprotected_cwd})`, "btn btn-primary btn-sm")
+    protectBtn.type = "button"
+    protectBtn.addEventListener("click", async () => {
+      protectBtn.disabled = true
+      try {
+        const installed = snapshot?.health?.installed_agents || {}
+        const hooks = ["codex", "claude-code", "opencode"].filter((slug) => installed[slug]?.installed)
+        const res = await api("/v1/config/projects", {
+          root: decision.unprotected_cwd,
+          install_hooks: hooks.length ? hooks : [event.client],
+        })
+        showToast(`Protected folder ${res.project_id}! Restart ${event.client} in that folder if needed.`)
+        render(await api("/v1/status"))
+      } catch (error) {
+        showToast(error.message, true)
+        protectBtn.disabled = false
+      }
+    })
+    recoverRow.append(protectBtn)
+    row.append(recoverRow)
   }
 
   const details = node("details")
@@ -583,13 +762,32 @@ function renderApprovals(data) {
         card.append(capBox)
       }
 
+      const warningsList = approval.body?.warnings || []
+      if (warningsList.length) {
+        const warnBox = node("div", undefined, "signal-box signal-box-warn")
+        warnBox.append(node("div", "Safety Override Notice", "signal-box-title"))
+        for (const w of warningsList) {
+          warnBox.append(node("div", `⚠ ${w}`, "signal-detail"))
+        }
+        card.append(warnBox)
+      }
+
       if (preview) {
         const previewWrap = node("div")
         previewWrap.append(
           node("div", preview.label, "approval-preview-label"),
-          node("pre", preview.text, "code-block"),
+          preview.isDiff ? buildDiffBlock(preview.text) : node("pre", preview.text, "code-block"),
         )
         card.append(previewWrap)
+      }
+
+      const scopeOptions = Array.isArray(approval.body?.eligible_scopes) && approval.body.eligible_scopes.length
+        ? approval.body.eligible_scopes
+        : [{ scope: "once", label: "Approve once", warning: "Allows only this exact action once." }]
+      const scopedExtra = scopeOptions.filter((opt) => opt.scope !== "once")
+      if (scopedExtra.length && approval.status === "pending") {
+        const note = node("div", `ℹ Scoped grant notice: ${scopedExtra[0].warning}`, "scope-warning-note")
+        card.append(note)
       }
 
       const details = node("details")
@@ -615,18 +813,16 @@ function renderApprovals(data) {
       idRow.append(copyBtn)
 
       const actions = node("div", undefined, "approval-actions")
-      for (const [choice, label, cls] of [
-        ["approved", "Approve exact retry", "btn btn-approve btn-sm"],
-        ["rejected", "Reject", "btn btn-reject btn-sm"],
-      ]) {
-        const button = node("button", label, cls)
+      for (const opt of scopeOptions) {
+        const button = node("button", opt.label, opt.scope === "once" ? "btn btn-approve btn-sm" : "btn btn-scoped btn-sm")
         button.type = "button"
+        button.title = opt.warning || ""
         button.disabled = approval.status !== "pending"
         button.addEventListener("click", async () => {
           button.disabled = true
           try {
-            await api(`/v1/approvals/${approval.id}/resolve`, { choice })
-            showToast(choice === "approved" ? "Approved exact retry for 5 minutes" : "Approval request rejected")
+            await api(`/v1/approvals/${approval.id}/resolve`, { choice: "approved", scope: opt.scope })
+            showToast(opt.scope === "once" ? "Approved exact action" : `Approved & activated: ${opt.label}`)
             render(await api("/v1/status"))
           } catch (error) {
             showToast(error.message, true)
@@ -635,6 +831,21 @@ function renderApprovals(data) {
         })
         actions.append(button)
       }
+      const rejectBtn = node("button", "Reject", "btn btn-reject btn-sm")
+      rejectBtn.type = "button"
+      rejectBtn.disabled = approval.status !== "pending"
+      rejectBtn.addEventListener("click", async () => {
+        rejectBtn.disabled = true
+        try {
+          await api(`/v1/approvals/${approval.id}/resolve`, { choice: "rejected" })
+          showToast("Approval request rejected")
+          render(await api("/v1/status"))
+        } catch (error) {
+          showToast(error.message, true)
+          rejectBtn.disabled = false
+        }
+      })
+      actions.append(rejectBtn)
 
       footer.append(idRow, actions)
       card.append(footer)
@@ -643,7 +854,105 @@ function renderApprovals(data) {
   )
 }
 
+function renderHealthCheck(data) {
+  const wrap = el("health-check-view")
+  const pill = el("health-summary-pill")
+  if (!wrap || !pill) return
+  const health = data.health || { projects: [], issues_count: 0 }
+  const projects = health.projects || []
+
+  if (health.issues_count > 0) {
+    pill.className = "status-pill status-warn"
+    pill.textContent = `${health.issues_count} hook issue${health.issues_count > 1 ? "s" : ""} found`
+  } else if (projects.some((p) => p.any_hooked)) {
+    pill.className = "status-pill status-online"
+    pill.textContent = "Hooks healthy"
+  } else {
+    pill.className = "status-pill status-warn"
+    pill.textContent = "No agent hooks installed yet"
+  }
+
+  if (!projects.length) {
+    wrap.replaceChildren(node("div", "No protected folders configured yet.", "empty-state"))
+    return
+  }
+
+  const statusMeta = {
+    verified: ["VERIFIED", "badge-allow"],
+    installed: ["INSTALLED", "badge-neutral"],
+    awaiting_tool_call: ["AWAITING TEST", "badge-review"],
+    needs_trust: ["NEEDS /hooks TRUST", "badge-review"],
+    stale_path: ["STALE PATH", "badge-block"],
+    missing_pre_tool_hook: ["BROKEN HOOK", "badge-block"],
+    malformed: ["MALFORMED", "badge-block"],
+    missing_grant: ["NO GRANT", "badge-block"],
+    folder_missing: ["MISSING FOLDER", "badge-block"],
+    not_installed: ["NOT HOOKED", "badge-neutral"],
+  }
+
+  wrap.replaceChildren(
+    ...projects.map((proj) => {
+      const card = node("article", undefined, "health-card")
+      const head = node("div", undefined, "kv-head")
+      head.append(node("h3", proj.project_id))
+      const btnRow = node("div", undefined, "approval-actions")
+
+      const testBtn = node("button", "Test Protection", "btn btn-ghost btn-sm")
+      testBtn.type = "button"
+      testBtn.addEventListener("click", async () => {
+        testBtn.disabled = true
+        try {
+          const res = await api("/v1/health/test", { project_id: proj.project_id })
+          showToast(`Self-test for ${proj.project_id}: ${res.result?.decision?.toUpperCase() || "OK"}`)
+          render(await api("/v1/status"))
+        } catch (error) {
+          showToast(error.message, true)
+        } finally {
+          testBtn.disabled = false
+        }
+      })
+
+      const repairBtn = node("button", "Install / Repair Hooks", "btn btn-primary btn-sm")
+      repairBtn.type = "button"
+      repairBtn.addEventListener("click", async () => {
+        repairBtn.disabled = true
+        try {
+          const installed = health.installed_agents || {}
+          const targets = ["codex", "claude-code", "opencode"].filter((slug) => installed[slug]?.installed)
+          const res = await api("/v1/health/repair", {
+            project_id: proj.project_id,
+            agents: targets.length ? targets : ["codex", "claude-code"],
+          })
+          const summary = Object.entries(res.hooks || {}).map(([k, v]) => `${k}: ${v}`).join(", ")
+          showToast(`Hooks updated for ${proj.project_id} (${summary})`)
+          render(await api("/v1/status"))
+        } catch (error) {
+          showToast(error.message, true)
+        } finally {
+          repairBtn.disabled = false
+        }
+      })
+
+      btnRow.append(testBtn, repairBtn)
+      head.append(btnRow)
+      card.append(head, node("div", proj.root, "kv-path"))
+
+      for (const [slug, info] of Object.entries(proj.hooks || {})) {
+        if (info.status === "not_installed" && !info.agent_installed) continue
+        const [label, cls] = statusMeta[info.status] || [info.status.toUpperCase(), "badge-neutral"]
+        const row = node("div", undefined, "health-agent-row")
+        const top = node("div", undefined, "approval-badges")
+        top.append(node("span", slug, "chip"), node("span", label, `decision-badge ${cls}`))
+        row.append(top, node("div", info.hint, "muted"))
+        card.append(row)
+      }
+      return card
+    }),
+  )
+}
+
 function renderAgentsAndPolicies(data) {
+  renderHealthCheck(data)
   el("agents").replaceChildren(
     ...data.clients.map((client) => {
       const instances = data.instances.filter((item) => item.client === client)
@@ -682,13 +991,13 @@ function renderAgentsAndPolicies(data) {
       const head = node("div", undefined, "kv-head")
       head.append(node("h3", name))
       if (projectEntries.length > 1) {
-        const removeBtn = node("button", "Remove", "btn btn-reject btn-sm")
+        const removeBtn = node("button", "Unprotect & Clean Hooks", "btn btn-reject btn-sm")
         removeBtn.type = "button"
         removeBtn.addEventListener("click", async () => {
           removeBtn.disabled = true
           try {
-            await api("/v1/config/projects/remove", { project_id: name })
-            showToast(`Removed protected folder ${name}`)
+            await api("/v1/config/projects/remove", { project_id: name, remove_hooks: true })
+            showToast(`Removed protected folder ${name} and cleaned Guardian hooks`)
             render(await api("/v1/status"))
           } catch (error) {
             showToast(error.message, true)
@@ -780,21 +1089,50 @@ function syncSelectClients(selectEl, clients) {
 function renderAnalysisStatus(data) {
   const info = data.analysis || {}
   const keyConfigured = Boolean(info.api_key_configured)
+  const providerEl = el("analysis-provider")
+  if (!analysisProviderTouched && providerEl) {
+    providerEl.value = keyConfigured ? "ollama_cloud" : "local_digest"
+  }
+  const provider = providerEl ? providerEl.value : "ollama_cloud"
   const pill = el("analysis-key-status")
-  pill.className = keyConfigured ? "status-pill status-online" : "status-pill status-warn"
-  el("analysis-key-label").textContent = keyConfigured ? "OLLAMA_API_KEY ready" : "OLLAMA_API_KEY missing"
-  el("analysis-setup-hint").hidden = keyConfigured
-  if (!analysisModelTouched && info.default_model) {
-    el("analysis-model").value = info.default_model
+  if (provider === "local_digest") {
+    pill.className = "status-pill status-online"
+    el("analysis-key-label").textContent = "Offline Local Digest Ready"
+    el("analysis-setup-hint").hidden = true
+  } else if (provider === "local_ollama") {
+    pill.className = "status-pill status-online"
+    el("analysis-key-label").textContent = "Local Ollama (No Key Needed)"
+    el("analysis-setup-hint").hidden = true
+  } else {
+    pill.className = keyConfigured ? "status-pill status-online" : "status-pill status-warn"
+    el("analysis-key-label").textContent = keyConfigured ? "OLLAMA_API_KEY ready" : "OLLAMA_API_KEY missing"
+    el("analysis-setup-hint").hidden = keyConfigured
+  }
+  if (!analysisModelTouched) {
+    el("analysis-model").value = provider === "local_ollama" ? "llama3.2" : (info.default_model || "glm-5.3-flash")
   }
 }
 
-function renderMode(mode) {
+function renderMode(mode, modeUntil = null) {
   const active = mode || "normal"
   const switcher = el("mode-switcher")
   switcher.hidden = false
   for (const btn of switcher.querySelectorAll(".mode-btn")) {
-    btn.classList.toggle("is-active", btn.dataset.mode === active)
+    const isTimed = Boolean(btn.dataset.duration)
+    const matched = active === "paused"
+      ? (btn.dataset.mode === "paused" && (modeUntil ? isTimed : !isTimed))
+      : btn.dataset.mode === active
+    btn.classList.toggle("is-active", matched)
+  }
+}
+
+function renderPreset(preset) {
+  const active = preset || "balanced"
+  const switcher = el("preset-switcher")
+  if (!switcher) return
+  switcher.hidden = false
+  for (const btn of switcher.querySelectorAll(".preset-btn")) {
+    btn.classList.toggle("is-active", btn.dataset.preset === active)
   }
 }
 
@@ -803,12 +1141,14 @@ function render(data) {
   el("last-sync").textContent = `Synced ${formatTime(Date.now() / 1000)}`
   el("last-sync").hidden = false
   el("refresh-btn").hidden = false
-  renderMode(data.mode)
+  renderMode(data.mode, data.mode_until)
+  renderPreset(data.preset)
 
   syncSelectClients(el("filter"), data.clients)
   syncSelectClients(el("analysis-client"), data.clients)
 
   renderKpis(data)
+  renderPauseAndPresetBanners(data)
   renderUrgentBanner(data)
   renderSecurityAlerts(data)
   renderTelemetryChart(data)
@@ -823,7 +1163,8 @@ async function runTrajectoryAnalysis(dryRun) {
   const periodSelect = el("analysis-period").value
   const period = periodSelect === "custom" ? el("analysis-custom-period").value.trim() : periodSelect
   const client = el("analysis-client").value || null
-  const model = el("analysis-model").value.trim() || "glm-5.3-flash"
+  const provider = el("analysis-provider")?.value || "ollama_cloud"
+  const model = el("analysis-model").value.trim() || (provider === "local_ollama" ? "llama3.2" : "glm-5.3-flash")
 
   if (!period) {
     el("analysis-error").textContent = "Enter a custom lookback period (e.g. 24h, 7d, 90m)."
@@ -838,10 +1179,13 @@ async function runTrajectoryAnalysis(dryRun) {
   el("analysis-error").textContent = ""
   el("analysis-output").textContent = dryRun
     ? "Building redacted trajectory preview…"
-    : `Analyzing trajectories (${period}) with Ollama Cloud model ${model}…`
+    : provider === "local_digest"
+      ? `Building instant local safety digest (${period})…`
+      : `Analyzing trajectories (${period}) with ${provider === "local_ollama" ? "Local Ollama" : "Ollama Cloud"} model ${model}…`
 
   try {
     const result = await api("/v1/analysis/trajectories", {
+      provider: dryRun && provider === "local_digest" ? "ollama_cloud" : provider,
       period,
       client,
       model,
@@ -853,14 +1197,21 @@ async function runTrajectoryAnalysis(dryRun) {
 
     const meta = el("analysis-status")
     meta.hidden = false
+    const badgeText = result.dry_run
+      ? "DRY RUN PREVIEW"
+      : result.provider === "local_digest"
+        ? "LOCAL INSTANT DIGEST"
+        : result.provider === "local_ollama"
+          ? "LOCAL OLLAMA REPORT"
+          : "OLLAMA CLOUD REPORT"
     meta.replaceChildren(
-      node("span", result.dry_run ? "DRY RUN PREVIEW" : "OLLAMA CLOUD REPORT", `decision-badge ${result.dry_run ? "badge-neutral" : "badge-allow"}`),
+      node("span", badgeText, `decision-badge ${result.dry_run ? "badge-neutral" : "badge-allow"}`),
       node("span", `model: ${result.model}`, "chip"),
       node("span", `period: ${result.period}`, "chip"),
       node("span", `scope: ${result.client || "all agents"}`, "chip"),
       node("span", `generated: ${formatTime(result.generated_at)}`, "chip"),
     )
-    showToast(result.dry_run ? "Generated redacted trajectory preview" : "Trajectory analysis complete")
+    showToast(result.dry_run ? "Generated redacted trajectory preview" : "Safety analysis complete")
   } catch (error) {
     el("analysis-error").textContent = error.message
     el("analysis-output").textContent = "Analysis could not be completed. See error above."
@@ -894,6 +1245,7 @@ async function connect() {
     el("last-sync").hidden = true
     el("refresh-btn").hidden = true
     el("mode-switcher").hidden = true
+    if (el("preset-switcher")) el("preset-switcher").hidden = true
     setConnection("status-warn", "Locked")
   }
 }
@@ -923,13 +1275,36 @@ el("refresh-btn").addEventListener("click", async () => {
 for (const modeBtn of document.querySelectorAll("#mode-switcher .mode-btn")) {
   modeBtn.addEventListener("click", async () => {
     try {
-      const res = await api("/v1/mode", { mode: modeBtn.dataset.mode })
-      renderMode(res.mode)
-      showToast(`Protection mode set to ${res.mode.replace("_", "-")}`)
+      const payload = { mode: modeBtn.dataset.mode }
+      if (modeBtn.dataset.duration) payload.duration_seconds = Number(modeBtn.dataset.duration)
+      const res = await api("/v1/mode", payload)
+      renderMode(res.mode, res.mode_until)
+      showToast(res.mode_until ? "Guardian paused for 10 minutes (auto-resumes)" : `Protection mode set to ${res.mode.replace("_", "-")}`)
       render(await api("/v1/status"))
     } catch (error) {
       showToast(error.message, true)
     }
+  })
+}
+
+for (const presetBtn of document.querySelectorAll("#preset-switcher .preset-btn")) {
+  presetBtn.addEventListener("click", async () => {
+    try {
+      const res = await api("/v1/preset", { preset: presetBtn.dataset.preset })
+      renderPreset(res.preset)
+      showToast(`Preset set to ${res.meta?.label || res.preset}`)
+      render(await api("/v1/status"))
+    } catch (error) {
+      showToast(error.message, true)
+    }
+  })
+}
+
+if (el("analysis-provider")) {
+  el("analysis-provider").addEventListener("change", () => {
+    analysisProviderTouched = true
+    analysisModelTouched = false
+    if (snapshot) renderAnalysisStatus(snapshot)
   })
 }
 

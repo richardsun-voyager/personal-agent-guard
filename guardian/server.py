@@ -181,7 +181,44 @@ def handler_for(guardian):
                 if self.path == "/v1/mode":
                     if identity != "@admin":
                         return self.send(403, {"error": "Dashboard authorization required"})
-                    return self.send(200, guardian.set_mode(payload.get("mode")))
+                    return self.send(
+                        200,
+                        guardian.set_mode(payload.get("mode"), duration_seconds=payload.get("duration_seconds")),
+                    )
+                if self.path == "/v1/preset":
+                    if identity != "@admin":
+                        return self.send(403, {"error": "Dashboard authorization required"})
+                    return self.send(200, guardian.set_preset(payload.get("preset")))
+                if self.path == "/v1/grants/revoke-all":
+                    if identity != "@admin":
+                        return self.send(403, {"error": "Dashboard authorization required"})
+                    return self.send(200, guardian.revoke_all_grants())
+                if self.path.startswith("/v1/grants/") and self.path.endswith("/revoke"):
+                    if identity != "@admin":
+                        return self.send(403, {"error": "Dashboard authorization required"})
+                    return self.send(200, guardian.revoke_grant(self.path.split("/")[3]))
+                if self.path == "/v1/health/repair":
+                    if identity != "@admin":
+                        return self.send(403, {"error": "Dashboard authorization required"})
+                    from .health_check import repair_project_hooks
+
+                    project_id = str(payload.get("project_id") or "")
+                    if project_id not in guardian.config.projects:
+                        raise ValueError(f"Unknown project_id: {project_id}")
+                    agents = payload.get("agents") or ["codex", "claude-code", "opencode"]
+                    if not isinstance(agents, list) or not all(isinstance(a, str) for a in agents):
+                        raise ValueError("agents must be a list of strings")
+                    repaired = repair_project_hooks(
+                        Path(guardian.config.projects[project_id]["root"]),
+                        agents,
+                        guardian.config.state_dir,
+                    )
+                    return self.send(200, {"ok": True, "project_id": project_id, "hooks": repaired})
+                if self.path == "/v1/health/test":
+                    if identity != "@admin":
+                        return self.send(403, {"error": "Dashboard authorization required"})
+                    res = guardian.run_self_test(str(payload.get("project_id") or ""), payload.get("client") or None)
+                    return self.send(200, {"ok": True, "result": res})
                 if self.path == "/v1/sessions/reset":
                     if identity != "@admin":
                         return self.send(403, {"error": "Dashboard authorization required"})
@@ -237,9 +274,14 @@ def handler_for(guardian):
                 if self.path == "/v1/config/projects/remove":
                     if identity != "@admin":
                         return self.send(403, {"error": "Dashboard authorization required"})
-                    remove_project(guardian.config.path, str(payload.get("project_id") or ""))
+                    project_id = str(payload.get("project_id") or "")
+                    removed_hooks = {}
+                    if payload.get("remove_hooks") and project_id in guardian.config.projects:
+                        from .health_check import remove_project_hooks
+                        removed_hooks = remove_project_hooks(Path(guardian.config.projects[project_id]["root"]))
+                    remove_project(guardian.config.path, project_id)
                     guardian.reload_config()
-                    return self.send(200, {"ok": True})
+                    return self.send(200, {"ok": True, "removed_hooks": removed_hooks})
                 if self.path == "/v1/config/trusted-destinations":
                     if identity != "@admin":
                         return self.send(403, {"error": "Dashboard authorization required"})
@@ -254,13 +296,23 @@ def handler_for(guardian):
                 if self.path.startswith("/v1/approvals/") and self.path.endswith("/resolve"):
                     if identity != "@admin":
                         return self.send(403, {"error": "Dashboard authorization required"})
-                    return self.send(200, guardian.resolve(self.path.split("/")[3], payload.get("choice")))
+                    return self.send(
+                        200,
+                        guardian.resolve(
+                            self.path.split("/")[3],
+                            payload.get("choice"),
+                            scope=payload.get("scope") or "once",
+                        ),
+                    )
                 if self.path == "/v1/analysis/trajectories":
                     if identity != "@admin":
                         return self.send(403, {"error": "Dashboard authorization required"})
+                    from .local_digest import build_local_digest
                     from .trajectory_analysis import (
+                        DEFAULT_LOCAL_MODEL,
                         DEFAULT_MODEL,
                         DEFAULT_PERIOD,
+                        LOCAL_OLLAMA_BASE_URL,
                         analyze_trajectories,
                         load_env_file,
                         resolve_setting,
@@ -274,18 +326,48 @@ def handler_for(guardian):
                         not isinstance(client_filter, str) or client_filter not in guardian.config.clients
                     ):
                         raise ValueError("Unknown client filter")
+                    provider = str(payload.get("provider") or "ollama_cloud").strip().lower()
+                    if provider not in {"local_digest", "local_ollama", "ollama_cloud"}:
+                        raise ValueError("Invalid analysis provider")
+                    if provider == "local_digest":
+                        digest = build_local_digest(
+                            guardian.config.state_dir / "guardian.sqlite3",
+                            period=period,
+                            client=client_filter,
+                        )
+                        return self.send(
+                            200,
+                            {
+                                "ok": True,
+                                "provider": "local_digest",
+                                "period": str(period),
+                                "client": client_filter,
+                                "model": "deterministic-local",
+                                "dry_run": False,
+                                "generated_at": time.time(),
+                                "analysis": digest["text"],
+                                "suggestions": digest["suggestions"],
+                            },
+                        )
+
                     model = payload.get("model") or None
                     if model is not None and (not isinstance(model, str) or not 1 <= len(model.strip()) <= 120):
                         raise ValueError("Invalid model name")
                     dry_run = bool(payload.get("dry_run", False))
                     self.connection.settimeout(90)
                     env_values = load_env_file()
-                    resolved_model = (model.strip() if model else "") or resolve_setting("OLLAMA_MODEL", env_values, DEFAULT_MODEL)
+                    if provider == "local_ollama":
+                        resolved_model = (model.strip() if model else "") or DEFAULT_LOCAL_MODEL
+                        base_url = LOCAL_OLLAMA_BASE_URL
+                    else:
+                        resolved_model = (model.strip() if model else "") or resolve_setting("OLLAMA_MODEL", env_values, DEFAULT_MODEL)
+                        base_url = None
                     try:
                         text = analyze_trajectories(
                             db_path=guardian.config.state_dir / "guardian.sqlite3",
                             period=period,
                             model=resolved_model,
+                            base_url=base_url,
                             client=client_filter,
                             dry_run=dry_run,
                         )
@@ -295,6 +377,7 @@ def handler_for(guardian):
                         200,
                         {
                             "ok": True,
+                            "provider": provider,
                             "period": str(period),
                             "client": client_filter,
                             "model": resolved_model,

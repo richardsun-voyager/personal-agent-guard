@@ -73,6 +73,13 @@ class Store:
             CREATE TABLE IF NOT EXISTS session_taint (
                 client TEXT, instance TEXT, session TEXT, state TEXT, updated REAL,
                 PRIMARY KEY(client, instance, session));
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS scoped_grants (
+                id TEXT PRIMARY KEY, client TEXT, instance TEXT, session TEXT,
+                project TEXT, scope TEXT, pattern TEXT, label TEXT, warning TEXT,
+                expires REAL, created REAL);
+            CREATE INDEX IF NOT EXISTS scoped_grants_lookup ON scoped_grants(client, instance, session, project, expires);
         """)
         self.retention_days = retention_days
         self.prune()
@@ -87,7 +94,55 @@ class Store:
         self.db.execute("DELETE FROM approvals WHERE expires < ?", (cutoff,))
         self.db.execute("DELETE FROM instances WHERE seen < ?", (cutoff,))
         self.db.execute("DELETE FROM session_taint WHERE updated < ?", (cutoff,))
+        self.db.execute("DELETE FROM scoped_grants WHERE expires < ?", (time.time(),))
         self.db.commit()
+
+    def get_setting(self, key, default=None):
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else default
+
+    def set_setting(self, key, value):
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, json.dumps(value)))
+
+    def add_grant(self, grant_id, *, client, instance, session, project, scope, pattern, label, warning, expires):
+        now = time.time()
+        self.db.execute(
+            "INSERT OR REPLACE INTO scoped_grants VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (grant_id, client, instance, session, project, scope, pattern or "", label, warning, float(expires), now),
+        )
+
+    def active_grants(self, *, client=None, instance=None, session=None, project=None, now=None):
+        ts = time.time() if now is None else float(now)
+        where = ["expires > ?"]
+        params = [ts]
+        if client is not None:
+            where.append("client = ?")
+            params.append(client)
+        if instance is not None:
+            where.append("instance = ?")
+            params.append(instance)
+        if session is not None:
+            where.append("session = ?")
+            params.append(session)
+        if project is not None:
+            where.append("project = ?")
+            params.append(project)
+        rows = self.db.execute(
+            f"SELECT * FROM scoped_grants WHERE {' AND '.join(where)} ORDER BY expires ASC",
+            params,
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def revoke_grant(self, grant_id):
+        return self.db.execute("DELETE FROM scoped_grants WHERE id=?", (grant_id,)).rowcount
+
+    def revoke_all_grants(self, *, client=None, instance=None, session=None):
+        if client and instance and session:
+            return self.db.execute(
+                "DELETE FROM scoped_grants WHERE client=? AND instance=? AND session=?",
+                (client, instance, session),
+            ).rowcount
+        return self.db.execute("DELETE FROM scoped_grants").rowcount
 
     def get_taint(self, client, instance, session):
         if not session:

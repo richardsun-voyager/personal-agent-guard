@@ -9,8 +9,18 @@ import uuid
 from pathlib import Path
 
 from .config import Configuration
+from .health_check import check_protection_health
 from .notify import send_notification
 from .policy import PolicyEngine
+from .presets import (
+    GRANT_SCOPES,
+    PRESET_METADATA,
+    PROJECT_EDITS_TTL_SECONDS,
+    PROTECTION_PRESETS,
+    SESSION_COMMAND_TTL_SECONDS,
+    apply_preset_and_scoped_grants,
+    eligible_scopes,
+)
 from .prompt_injection import (
     apply_post_tool_signals,
     evaluate_taint_escalation,
@@ -33,6 +43,7 @@ EVENTS = {
     "session.started", "session.ended", "tool.started", "tool.completed", "tool.failed",
     "permission.resolved", "adapter.error", "approval.requested", "approval.resolved",
     "security.prompt_injection_detected", "session.circuit_breaker_reset",
+    "guard.preset_changed", "grant.created", "grant.revoked",
 }
 
 
@@ -42,17 +53,49 @@ class Guardian:
         self.store = Store(config.state_dir / "guardian.sqlite3", config.data.get("retention_days", 30))
         self.lock = threading.RLock()
         self.approval_cv = threading.Condition()
-        self.mode = "normal"
+        saved_mode = self.store.get_setting("mode", "normal")
+        self.mode = saved_mode if saved_mode in GUARD_MODES else "normal"
+        saved_until = self.store.get_setting("mode_until", None)
+        self.mode_until = float(saved_until) if isinstance(saved_until, (int, float)) else None
+        saved_preset = self.store.get_setting("preset", "balanced")
+        self.preset = saved_preset if saved_preset in PROTECTION_PRESETS else "balanced"
+        self.last_pause_notify = 0.0
         self.engines = {}
         self.last_prune = 0
 
-    def set_mode(self, mode):
+    def _effective_mode(self):
+        if self.mode == "paused" and self.mode_until is not None and time.time() >= self.mode_until:
+            self.mode = "normal"
+            self.mode_until = None
+            self.store.set_setting("mode", "normal")
+            self.store.set_setting("mode_until", None)
+            self.store.event("dashboard", {"mode": "normal", "event_type": "guard.mode_changed", "reason": "Timed pause expired"}, "guard.mode_changed")
+        return self.mode
+
+    def set_mode(self, mode, *, duration_seconds=None):
         if mode not in GUARD_MODES:
             raise ValueError(f"mode must be one of: {', '.join(sorted(GUARD_MODES))}")
+        mode_until = None
+        if mode == "paused" and duration_seconds is not None:
+            if isinstance(duration_seconds, bool) or not isinstance(duration_seconds, (int, float)) or duration_seconds <= 0:
+                raise ValueError("duration_seconds must be a positive number")
+            mode_until = time.time() + min(float(duration_seconds), 86400.0)
         with self.lock, self.store.db:
             self.mode = mode
-            self.store.event("dashboard", {"mode": mode, "event_type": "guard.mode_changed"}, "guard.mode_changed")
-            return {"ok": True, "mode": self.mode}
+            self.mode_until = mode_until
+            self.store.set_setting("mode", mode)
+            self.store.set_setting("mode_until", mode_until)
+            self.store.event("dashboard", {"mode": mode, "mode_until": mode_until, "event_type": "guard.mode_changed"}, "guard.mode_changed")
+            return {"ok": True, "mode": self.mode, "mode_until": self.mode_until}
+
+    def set_preset(self, preset):
+        if preset not in PROTECTION_PRESETS:
+            raise ValueError(f"preset must be one of: {', '.join(PROTECTION_PRESETS)}")
+        with self.lock, self.store.db:
+            self.preset = preset
+            self.store.set_setting("preset", preset)
+            self.store.event("dashboard", {"preset": preset, "event_type": "guard.preset_changed"}, "guard.preset_changed")
+            return {"ok": True, "preset": self.preset, "meta": PRESET_METADATA[preset]}
 
     def reload_config(self):
         """Hot-reload trusted TOML config without restarting the Guardian service."""
@@ -117,18 +160,59 @@ class Guardian:
         notify_payload = None
         with self.lock, self.store.db:
             self.touch(client, payload)
-            if self.mode == "paused":
+            current_mode = self._effective_mode()
+            if current_mode == "paused":
+                rem_note = ""
+                if self.mode_until:
+                    rem = max(1, int(self.mode_until - time.time()))
+                    rem_note = f" (auto-resumes in {rem // 60}m {rem % 60:02d}s)"
                 result = {
                     "decision": "block",
-                    "reason": "Guardian is paused (emergency block-all mode active in console)",
+                    "reason": f"Guardian is paused (emergency block-all mode active in console){rem_note}",
                     "decision_id": uuid.uuid4().hex,
                     "policy_version": "mode:paused",
                     "matched_rules": ["console.mode.paused"],
                     "project_id": payload.get("project_id") or "",
                 }
                 self.store.event(client, {**payload, "decision": result}, "guard.decided")
-                return result
-            project = self.project(client, payload)
+                if time.time() - self.last_pause_notify >= 30.0:
+                    self.last_pause_notify = time.time()
+                    notify_payload = (
+                        f"Blocked — Guardian is Paused ({client})",
+                        "Switch Protection Mode back to Normal in the Guardian console to resume.",
+                    )
+                else:
+                    notify_payload = None
+                if notify_payload is not None:
+                    pass
+                else:
+                    return result
+            else:
+                notify_payload = None
+        if current_mode == "paused":
+            if notify_payload is not None:
+                send_notification(notify_payload[0], notify_payload[1], urgency="normal")
+            return result
+        with self.lock, self.store.db:
+            try:
+                project = self.project(client, payload)
+            except ValueError as exc:
+                cwd_raw = payload.get("action", {}).get("arguments", {}).get("cwd")
+                if not payload.get("project_id") and isinstance(cwd_raw, str) and "outside all granted projects" in str(exc):
+                    resolved_cwd = str(Path(cwd_raw).expanduser().resolve())
+                    result = {
+                        "decision": "block",
+                        "risk": "medium",
+                        "reason": f"Folder is not protected yet ({resolved_cwd}); add it via '+ Protect Folder' in Guardian to allow work there",
+                        "decision_id": uuid.uuid4().hex,
+                        "policy_version": "workspace:unprotected",
+                        "matched_rules": ["workspace.unprotected_folder"],
+                        "project_id": "",
+                        "unprotected_cwd": resolved_cwd,
+                    }
+                    self.store.event(client, {**payload, "decision": result}, "guard.decided")
+                    return result
+                raise
             profile = self.config.clients[client].get("profile", "default")
             version = self.config.version(profile, project)
             session_id = payload.get("session_id")
@@ -242,6 +326,44 @@ class Guardian:
                     taint_state, action, result, destinations=destinations
                 )
                 rules.extend(taint_rules)
+
+            # Warning-backed Protection Presets & Smart Scoped Approvals.
+            action_warnings: list[str] = []
+            matched_grant_id = None
+            if not approval_id and current_mode == "normal":
+                active_grants = (
+                    self.store.active_grants(
+                        client=client,
+                        instance=payload["instance_id"],
+                        session=session_id,
+                        project=project,
+                    )
+                    if session_id
+                    else []
+                )
+                result, preset_rules, preset_warnings, matched_grant_id = apply_preset_and_scoped_grants(
+                    preset=self.preset,
+                    action=action,
+                    result=result,
+                    static_result=static_result,
+                    taint_summary=taint_summary,
+                    active_grants=active_grants,
+                    engine=engine,
+                )
+                rules.extend(preset_rules)
+                action_warnings.extend(preset_warnings)
+            scope_options = (
+                eligible_scopes(
+                    action,
+                    result,
+                    static_result=static_result,
+                    taint_summary=taint_summary,
+                    engine=engine,
+                    session_id=session_id,
+                )
+                if result.get("decision") == "approval_required"
+                else []
+            )
             if approval_id:
                 # An exact retry does not accrue trajectory risk twice.
                 if previous and result["decision"] != "block":
@@ -288,6 +410,10 @@ class Guardian:
                             approval_body["static_analysis"] = static_result
                         if taint_summary and (taint_summary.get("warnings") or taint_summary.get("flags")):
                             approval_body["taint"] = taint_summary
+                        if action_warnings:
+                            approval_body["warnings"] = action_warnings
+                        if scope_options:
+                            approval_body["eligible_scopes"] = scope_options
                         self.store.db.execute("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?,?)", (
                             approval_id, client, payload["instance_id"], payload.get("session_id"), fingerprint,
                             version, time.time() + 300, "pending", json.dumps(approval_body),
@@ -303,6 +429,10 @@ class Guardian:
                 result["static_analysis"] = static_result
             if taint_summary and (taint_summary.get("warnings") or taint_summary.get("flags")):
                 result["taint"] = taint_summary
+            if action_warnings:
+                result["warnings"] = action_warnings
+            if matched_grant_id:
+                result["grant_id"] = matched_grant_id
 
             # Persist updated session taint & circuit breaker state.
             if taint_state is not None:
@@ -328,8 +458,8 @@ class Guardian:
                     taint_state["updated"] = time.time()
                 self.store.save_taint(client, payload["instance_id"], session_id, taint_state)
             result.update(decision_id=uuid.uuid4().hex, policy_version=version, matched_rules=rules, project_id=project)
-            # Do not cache a one-use approval's allow verdict for replay.
-            if not using_approval:
+            # Do not cache a one-use approval or temporary scoped-grant verdict for replay.
+            if not using_approval and not matched_grant_id and not result.get("auto_allow_source"):
                 self.store.db.execute("INSERT OR REPLACE INTO decisions VALUES (?,?,?,?,?)", (scope, request, fingerprint, json.dumps(result), time.time()))
             self.store.event(client, {**payload, "approval_id": approval_id, "decision": result}, "guard.decided")
         if notify_payload is not None:
@@ -444,17 +574,106 @@ class Guardian:
             )
             return {"ok": True, "cleared": bool(cleared)}
 
-    def resolve(self, approval_id, choice):
+    def resolve(self, approval_id, choice, *, scope="once"):
         if choice not in {"approved", "rejected"}:
             raise ValueError("choice must be approved or rejected")
+        selected_scope = scope or "once"
+        if selected_scope not in GRANT_SCOPES:
+            raise ValueError(f"scope must be one of: {', '.join(GRANT_SCOPES)}")
+        created_grant = None
         with self.lock, self.store.db:
-            changed = self.store.db.execute("UPDATE approvals SET status=? WHERE id=? AND status='pending' AND expires>?", (choice, approval_id, time.time())).rowcount
-            if not changed:
+            row = self.store.db.execute(
+                "SELECT * FROM approvals WHERE id=? AND status='pending' AND expires>?",
+                (approval_id, time.time()),
+            ).fetchone()
+            if not row:
                 raise ValueError("Approval is missing, expired, or already resolved")
-            self.store.event("dashboard", {"approval_id": approval_id, "choice": choice}, "approval.resolved")
+            body = json.loads(row["body"])
+            if choice == "approved" and selected_scope != "once":
+                allowed_options = body.get("eligible_scopes") or []
+                matched_opt = next((opt for opt in allowed_options if opt.get("scope") == selected_scope), None)
+                if matched_opt is None:
+                    raise ValueError(f"Scope '{selected_scope}' is not permitted for this high-risk or sensitive action")
+                req = body.get("request") or {}
+                project_id = self.project(row["client"], req)
+                ttl = PROJECT_EDITS_TTL_SECONDS if selected_scope == "project_edits_15m" else SESSION_COMMAND_TTL_SECONDS
+                expires_at = time.time() + ttl
+                grant_id = uuid.uuid4().hex
+                pattern = matched_opt.get("signature") or ""
+                label = matched_opt.get("label") or selected_scope
+                warning = matched_opt.get("warning") or ""
+                self.store.add_grant(
+                    grant_id,
+                    client=row["client"],
+                    instance=row["instance"],
+                    session=row["session"],
+                    project=project_id,
+                    scope=selected_scope,
+                    pattern=pattern,
+                    label=label,
+                    warning=warning,
+                    expires=expires_at,
+                )
+                created_grant = {
+                    "id": grant_id,
+                    "scope": selected_scope,
+                    "pattern": pattern,
+                    "label": label,
+                    "warning": warning,
+                    "expires": expires_at,
+                }
+                self.store.event("dashboard", {"event_type": "grant.created", "grant": created_grant}, "grant.created")
+
+            self.store.db.execute("UPDATE approvals SET status=? WHERE id=?", (choice, approval_id))
+            self.store.event(
+                "dashboard",
+                {"approval_id": approval_id, "choice": choice, "scope": selected_scope},
+                "approval.resolved",
+            )
         with self.approval_cv:
             self.approval_cv.notify_all()
-        return {"ok": True, "resume": "Waiting tool calls resume automatically; otherwise retry the exact action"}
+        res = {"ok": True, "scope": selected_scope, "resume": "Waiting tool calls resume automatically; otherwise retry the exact action"}
+        if created_grant is not None:
+            res["grant"] = created_grant
+        return res
+
+    def revoke_grant(self, grant_id):
+        with self.lock, self.store.db:
+            removed = self.store.revoke_grant(grant_id)
+            if not removed:
+                raise ValueError("Scoped grant is missing or already expired")
+            self.store.event("dashboard", {"event_type": "grant.revoked", "grant_id": grant_id}, "grant.revoked")
+            return {"ok": True}
+
+    def revoke_all_grants(self):
+        with self.lock, self.store.db:
+            count = self.store.revoke_all_grants()
+            self.store.event("dashboard", {"event_type": "grant.revoked", "count": count}, "grant.revoked")
+            return {"ok": True, "revoked": count}
+
+    def run_self_test(self, project_id, client=None):
+        if project_id not in self.config.projects:
+            raise ValueError(f"Unknown project_id: {project_id}")
+        target_client = client
+        if not target_client:
+            target_client = next(
+                (name for name, info in self.config.clients.items() if project_id in (info.get("projects") or [])),
+                None,
+            )
+        if not target_client or target_client not in self.config.clients:
+            raise ValueError(f"No client is granted access to project '{project_id}'")
+        root = self.config.projects[project_id]["root"]
+        return self.evaluate(
+            target_client,
+            {
+                "schema_version": 1,
+                "request_id": f"self-test:{uuid.uuid4().hex[:12]}",
+                "instance_id": f"self-test:{target_client}",
+                "session_id": f"self-test-{project_id}",
+                "project_id": project_id,
+                "action": {"kind": "shell", "native_tool_name": "Bash", "arguments": {"command": "pwd", "cwd": root}},
+            },
+        )
 
     def snapshot(self):
         from .trajectory_analysis import (
@@ -480,7 +699,12 @@ class Guardian:
             }
             return {
                 "ok": True,
-                "mode": self.mode,
+                "mode": self._effective_mode(),
+                "mode_until": self.mode_until,
+                "preset": self.preset,
+                "presets": PRESET_METADATA,
+                "scoped_grants": self.store.active_grants(),
+                "health": check_protection_health(self.config, self.store),
                 "clients": list(self.config.clients),
                 "client_grants": {name: list(info.get("projects", [])) for name, info in self.config.clients.items()},
                 "instances": instances,

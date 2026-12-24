@@ -70,8 +70,31 @@ def format_action_summary(approval: dict) -> tuple[str, str]:
     if static_info.get("badges"):
         prefix_lines.append("⚠ CAPABILITY SIGNALS: [" + ", ".join(str(b) for b in static_info["badges"][:4]) + "]")
     raw_preview = args.get("command") or args.get("content") or args.get("patch") or args.get("url") or body.get("reason", "")
+    warnings_list = body.get("warnings") or []
+    if warnings_list:
+        prefix_lines.append("⚠ SAFETY NOTICE: " + " | ".join(str(w) for w in warnings_list[:2]))
     preview = ("\n".join(prefix_lines) + "\n\n" + str(raw_preview)) if prefix_lines else str(raw_preview)
     return headline, preview[:800]
+
+
+def _autostart_entry_path() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library/LaunchAgents/local.agent-guardian.plist"
+    return Path.home() / ".config/autostart/personal-ai-guardian.desktop"
+
+
+def toggle_start_at_login(enable: bool) -> bool:
+    """Enable or disable background Guardian start at user login."""
+    entry = _autostart_entry_path()
+    if not enable:
+        if entry.exists():
+            entry.unlink()
+        return False
+    if sys.platform == "linux":
+        inst = _load_script("guardian_desktop_inst_auto", "scripts/install_desktop_app.py")
+        inst.install_linux_desktop_entries(ROOT, autostart=True)
+        return True
+    return entry.exists()
 
 
 def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None) -> int:
@@ -113,7 +136,7 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
     root.geometry("560x640")
     root.minsize(500, 540)
 
-    # First-run setup via native folder picker if guardian.local.toml does not exist yet.
+    # First-run setup via native folder picker + auto-detected agent hook setup.
     if not cfg.exists():
         root.withdraw()
         picked = filedialog.askdirectory(
@@ -128,9 +151,21 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             root.destroy()
             return 0
         try:
+            from .health_check import detect_installed_agents, repair_project_hooks
+
             proj = setup_agent.installer.project_path(picked)
             setup_agent.ensure_project_and_client(cfg, [proj], "claude-code")
-            setup_agent.ensure_runtime(cfg)
+            _, init_state_dir = setup_agent.ensure_runtime(cfg)
+            detected = detect_installed_agents()
+            auto_agents = [slug for slug in ("claude-code", "codex", "opencode") if detected.get(slug, {}).get("installed")]
+            if not auto_agents:
+                auto_agents = ["claude-code", "codex"]
+            hook_res = repair_project_hooks(proj, auto_agents, init_state_dir)
+            summary = "\n".join(f"• {k}: {v}" for k, v in hook_res.items())
+            messagebox.showinfo(
+                "First Folder Protected",
+                f"Protected folder configured:\n{proj}\n\nAgent hooks installed:\n{summary}",
+            )
         except Exception as exc:
             messagebox.showerror("Setup Error", str(exc))
             root.destroy()
@@ -142,6 +177,7 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         manage.start_service(cfg=cfg, port=port, open_browser=False)
 
     current_approval_id: list[str | None] = [None]
+    current_scoped_opt: list[dict | None] = [None]
     last_notified_id: list[str | None] = [None]
 
     def get_token() -> str:
@@ -160,38 +196,98 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
 
     # Mode switcher bar
     mode_frame = tk.Frame(root, bg=BG)
-    mode_frame.pack(fill="x", padx=14, pady=(0, 10))
-    tk.Label(mode_frame, text="Protection Mode:", bg=BG, fg=MUTED, font=("Sans", 9, "bold")).pack(side="left", padx=(0, 8))
+    mode_frame.pack(fill="x", padx=14, pady=(0, 6))
+    tk.Label(mode_frame, text="Mode:", bg=BG, fg=MUTED, font=("Sans", 9, "bold")).pack(side="left", padx=(0, 6))
     mode_buttons: dict[str, tk.Button] = {}
 
-    def set_mode(new_mode: str):
+    def set_mode(new_mode: str, duration: int | None = None):
         try:
-            api_request(port, get_token(), "/v1/mode", {"mode": new_mode})
+            body: dict = {"mode": new_mode}
+            if duration:
+                body["duration_seconds"] = duration
+            api_request(port, get_token(), "/v1/mode", body)
             refresh_once()
         except Exception as exc:
             messagebox.showerror("Guardian", f"Could not change mode: {exc}")
 
-    for mode_key, label, active_fg in (
-        ("normal", "Normal", TEAL),
-        ("read_only", "Read-Only", AMBER),
-        ("paused", "Pause All", ROSE),
+    for mode_key, label, active_fg, dur in (
+        ("normal", "Normal", TEAL, None),
+        ("read_only", "Read-Only", AMBER, None),
+        ("paused_10m", "Pause 10m", AMBER, 600),
+        ("paused", "Pause All", ROSE, None),
     ):
+        real_mode = "paused" if mode_key == "paused_10m" else mode_key
         btn = tk.Button(
             mode_frame,
             text=label,
-            command=lambda m=mode_key: set_mode(m),
+            command=lambda m=real_mode, d=dur: set_mode(m, d),
             bg=CARD,
             fg=active_fg,
             activebackground="#1a2742",
             activeforeground=TEXT,
             relief="flat",
-            padx=12,
-            pady=5,
+            padx=10,
+            pady=4,
             font=("Sans", 9, "bold"),
             cursor="hand2",
         )
-        btn.pack(side="left", padx=4)
+        btn.pack(side="left", padx=3)
         mode_buttons[mode_key] = btn
+
+    # Protection Preset switcher bar
+    preset_frame = tk.Frame(root, bg=BG)
+    preset_frame.pack(fill="x", padx=14, pady=(0, 8))
+    tk.Label(preset_frame, text="Preset:", bg=BG, fg=MUTED, font=("Sans", 9, "bold")).pack(side="left", padx=(0, 6))
+    preset_buttons: dict[str, tk.Button] = {}
+
+    def set_preset(new_preset: str):
+        try:
+            res = api_request(port, get_token(), "/v1/preset", {"preset": new_preset})
+            if new_preset == "everyday":
+                warn = (res.get("meta") or {}).get("warning") or ""
+                if warn:
+                    messagebox.showinfo("Everyday Dev Preset Active", warn)
+            refresh_once()
+        except Exception as exc:
+            messagebox.showerror("Guardian", f"Could not change preset: {exc}")
+
+    for preset_key, label, fg_color in (
+        ("everyday", "Everyday Dev", AMBER),
+        ("balanced", "Balanced", CYAN),
+        ("strict", "Strict", TEXT),
+    ):
+        btn = tk.Button(
+            preset_frame,
+            text=label,
+            command=lambda p=preset_key: set_preset(p),
+            bg=CARD,
+            fg=fg_color,
+            activebackground="#1a2742",
+            activeforeground=TEXT,
+            relief="flat",
+            padx=10,
+            pady=4,
+            font=("Sans", 9, "bold"),
+            cursor="hand2",
+        )
+        btn.pack(side="left", padx=3)
+        preset_buttons[preset_key] = btn
+
+    grants_var = tk.StringVar(value="")
+    grants_bar = tk.Frame(root, bg="#261f0e", highlightbackground=AMBER, highlightthickness=1, padx=10, pady=6)
+    tk.Label(grants_bar, textvariable=grants_var, bg="#261f0e", fg=AMBER, font=("Sans", 8, "bold")).pack(side="left", fill="x", expand=True)
+    tk.Button(
+        grants_bar,
+        text="Revoke All",
+        command=lambda: (api_request(port, get_token(), "/v1/grants/revoke-all", {}), refresh_once()),
+        bg="#7c2d12",
+        fg=TEXT,
+        relief="flat",
+        padx=8,
+        pady=2,
+        font=("Sans", 8, "bold"),
+        cursor="hand2",
+    ).pack(side="right")
 
     # KPI strip
     kpi_frame = tk.Frame(root, bg=BG)
@@ -238,32 +334,57 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
     action_row = tk.Frame(approval_box, bg=CARD)
     action_row.pack(fill="x")
 
-    def resolve_current(choice: str):
+    def resolve_current(choice: str, scope: str = "once"):
         ap_id = current_approval_id[0]
         if not ap_id:
             return
         try:
-            api_request(port, get_token(), f"/v1/approvals/{ap_id}/resolve", {"choice": choice})
+            api_request(port, get_token(), f"/v1/approvals/{ap_id}/resolve", {"choice": choice, "scope": scope})
             refresh_once()
         except Exception as exc:
             messagebox.showerror("Approval Error", str(exc))
 
     approve_btn = tk.Button(
         action_row,
-        text="Approve & Resume",
-        command=lambda: resolve_current("approved"),
+        text="Approve Once",
+        command=lambda: resolve_current("approved", "once"),
         bg="#0f766e",
         fg=TEXT,
         activebackground="#115e59",
         activeforeground=TEXT,
         relief="flat",
-        padx=14,
+        padx=12,
         pady=7,
-        font=("Sans", 10, "bold"),
+        font=("Sans", 9, "bold"),
         state="disabled",
         cursor="hand2",
     )
-    approve_btn.pack(side="left", padx=(0, 8))
+    approve_btn.pack(side="left", padx=(0, 6))
+
+    scoped_btn_var = tk.StringVar(value="Allow Scoped")
+
+    def resolve_scoped():
+        opt = current_scoped_opt[0]
+        if not opt:
+            return
+        resolve_current("approved", opt["scope"])
+
+    scoped_btn = tk.Button(
+        action_row,
+        textvariable=scoped_btn_var,
+        command=resolve_scoped,
+        bg="#0369a1",
+        fg=TEXT,
+        activebackground="#075985",
+        activeforeground=TEXT,
+        relief="flat",
+        padx=10,
+        pady=7,
+        font=("Sans", 9, "bold"),
+        state="disabled",
+        cursor="hand2",
+    )
+    scoped_btn.pack(side="left", padx=(0, 6))
 
     reject_btn = tk.Button(
         action_row,
@@ -274,9 +395,9 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         activebackground="#881337",
         activeforeground=TEXT,
         relief="flat",
-        padx=14,
+        padx=12,
         pady=7,
-        font=("Sans", 10, "bold"),
+        font=("Sans", 9, "bold"),
         state="disabled",
         cursor="hand2",
     )
@@ -377,6 +498,28 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         cursor="hand2",
     ).pack(side="left", padx=(0, 8))
 
+    autostart_var = tk.BooleanVar(value=_autostart_entry_path().exists())
+
+    def on_autostart_toggle():
+        try:
+            enabled = toggle_start_at_login(autostart_var.get())
+            autostart_var.set(enabled)
+        except Exception as exc:
+            messagebox.showerror("Autostart", str(exc))
+
+    tk.Checkbutton(
+        controls,
+        text="Start at login",
+        variable=autostart_var,
+        command=on_autostart_toggle,
+        bg=CARD,
+        fg=MUTED,
+        selectcolor=INPUT,
+        activebackground=CARD,
+        activeforeground=TEXT,
+        font=("Sans", 8),
+    ).pack(side="left", padx=(4, 0))
+
     service_btn_var = tk.StringVar(value="Stop Service")
     tk.Button(
         controls,
@@ -414,12 +557,31 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
 
         service_btn_var.set("Stop Service")
         mode = snap.get("mode", "normal")
+        mode_until = snap.get("mode_until")
+        preset = snap.get("preset", "balanced")
         mode_labels = {"normal": ("● Online · Normal", TEAL), "read_only": ("● Read-Only", AMBER), "paused": ("● PAUSED", ROSE)}
         lbl, color = mode_labels.get(mode, ("● Online", TEAL))
+        if mode == "paused" and mode_until:
+            rem_p = max(0, int(mode_until - time.time()))
+            lbl = f"● PAUSED ({rem_p // 60}m {rem_p % 60:02d}s)"
         status_var.set(lbl)
         status_lbl.configure(fg=color)
         for key, btn in mode_buttons.items():
-            btn.configure(bg="#1d2f4d" if key == mode else CARD)
+            is_active = (key == "paused_10m" and mode == "paused" and bool(mode_until)) or (
+                key == "paused" and mode == "paused" and not mode_until
+            ) or (key == mode and mode != "paused")
+            btn.configure(bg="#1d2f4d" if is_active else CARD)
+        for key, btn in preset_buttons.items():
+            btn.configure(bg="#1d2f4d" if key == preset else CARD)
+
+        active_grants = snap.get("scoped_grants") or []
+        if active_grants:
+            summary_g = ", ".join(f"{g['label']} ({max(0, int(g['expires'] - time.time())) // 60}m)" for g in active_grants[:2])
+            grants_var.set(f"Active grant: {summary_g}")
+            if not grants_bar.winfo_ismapped():
+                grants_bar.pack(fill="x", padx=14, pady=(0, 8), before=kpi_frame)
+        elif grants_bar.winfo_ismapped():
+            grants_bar.pack_forget()
 
         stats = snap.get("stats") or {}
         d24 = stats.get("decisions_24h") or {}
@@ -434,6 +596,15 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             current_approval_id[0] = first["id"]
             rem = max(0, int(first["expires"] - time.time()))
             headline, preview = format_action_summary(first)
+            opts = [o for o in ((first.get("body") or {}).get("eligible_scopes") or []) if o.get("scope") != "once"]
+            current_scoped_opt[0] = opts[0] if opts else None
+            if opts:
+                scoped_btn_var.set(opts[0]["label"])
+                scoped_btn.configure(state="normal")
+            else:
+                scoped_btn_var.set("Single-Use Only")
+                scoped_btn.configure(state="disabled")
+            root.title(f"Personal AI Guardian — [{len(pending)} APPROVAL WAITING]")
             approval_box.configure(highlightbackground=AMBER)
             approval_head.configure(fg=AMBER)
             approval_head_var.set(f"Approval Needed ({len(pending)} pending · {rem}s left)")
@@ -445,10 +616,16 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
                 last_notified_id[0] = first["id"]
                 try:
                     root.bell()
+                    root.deiconify()
+                    root.lift()
                 except Exception:
                     pass
         else:
             current_approval_id[0] = None
+            current_scoped_opt[0] = None
+            scoped_btn_var.set("Allow Scoped")
+            scoped_btn.configure(state="disabled")
+            root.title("Personal AI Guardian — [PAUSED]" if mode == "paused" else "Personal AI Guardian")
             approval_box.configure(highlightbackground=BORDER)
             approval_head.configure(fg=TEAL)
             approval_head_var.set("All Clear — No Pending Approvals")

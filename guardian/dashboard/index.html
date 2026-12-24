@@ -23,9 +23,15 @@
         </div>
       </div>
       <div class="topbar-meta">
+        <div id="preset-switcher" class="mode-group" role="group" aria-label="Protection preset" hidden>
+          <button type="button" class="preset-btn" data-preset="everyday" title="Auto-allows routine code edits & safe tests; still warns/stops on risky code, secrets, network, and taint">Everyday Dev</button>
+          <button type="button" class="preset-btn is-active" data-preset="balanced" title="Default: asks before file edits, scripts, and external network">Balanced</button>
+          <button type="button" class="preset-btn" data-preset="strict" title="Maximum review: escalates mkdir, network, and medium code signals">Strict</button>
+        </div>
         <div id="mode-switcher" class="mode-group" role="group" aria-label="Guardian protection mode" hidden>
           <button type="button" class="mode-btn is-active" data-mode="normal">Normal</button>
           <button type="button" class="mode-btn" data-mode="read_only">Read-Only</button>
+          <button type="button" class="mode-btn mode-btn-warn" data-mode="paused" data-duration="600">Pause 10m</button>
           <button type="button" class="mode-btn mode-btn-danger" data-mode="paused">Pause All</button>
         </div>
         <span id="last-sync" class="sync-time" hidden></span>
@@ -85,6 +91,9 @@
 
       <!-- TAB 1: OVERVIEW & LIVE FEED -->
       <div id="panel-overview" class="tab-panel" data-panel="overview">
+        <div id="pause-banner" class="alert-banner alert-banner-critical" hidden></div>
+        <div id="preset-banner" class="alert-banner alert-banner-info" hidden></div>
+        <div id="grants-banner" class="grants-banner" hidden></div>
         <div id="urgent-approvals" class="urgent-banner" hidden></div>
         <div id="security-alerts" class="security-alerts" hidden></div>
 
@@ -158,6 +167,17 @@
 
       <!-- TAB 3: AGENTS & POLICIES -->
       <div id="panel-policies" class="tab-panel" data-panel="policies" hidden>
+        <section class="panel" aria-label="Protection Health Check">
+          <div class="panel-header">
+            <div>
+              <h2>Protection Health Check</h2>
+              <p class="muted">Live verification of installed hooks, script paths, and observed PreToolUse evaluations per protected folder.</p>
+            </div>
+            <span id="health-summary-pill" class="status-pill status-connecting">Checking…</span>
+          </div>
+          <div id="health-check-view" class="health-grid"></div>
+        </section>
+
         <section class="panel" aria-label="Agent connections">
           <div class="panel-header">
             <div>
@@ -233,6 +253,14 @@
 
           <form id="analysis-form" class="analysis-controls">
             <label>
+              <span>Analysis engine</span>
+              <select id="analysis-provider">
+                <option value="local_digest">Local Instant Digest (Offline, No Key)</option>
+                <option value="local_ollama">Local Ollama (127.0.0.1:11434)</option>
+                <option value="ollama_cloud">Ollama Cloud (API Key)</option>
+              </select>
+            </label>
+            <label>
               <span>Lookback period</span>
               <select id="analysis-period">
                 <option value="1h">Last 1 hour</option>
@@ -266,7 +294,7 @@
           </form>
 
           <div id="analysis-setup-hint" class="setup-hint" hidden>
-            <strong>OLLAMA_API_KEY not detected.</strong> Copy <code>.envexample</code> to <code>.env</code> in <code>agent_guardrail_personal</code> and set <code>OLLAMA_API_KEY</code> (or export it in the Guardian service environment). You can still use <strong>Dry Run Preview</strong> to inspect the redacted trajectory payload locally.
+            <strong>OLLAMA_API_KEY not detected.</strong> Use <strong>Local Instant Digest</strong> (zero setup, offline) or <strong>Local Ollama</strong> (<code>127.0.0.1:11434</code>) right now, or set <code>OLLAMA_API_KEY</code> in <code>.env</code> for Ollama Cloud.
           </div>
 
           <div id="analysis-status" class="analysis-meta" hidden></div>
