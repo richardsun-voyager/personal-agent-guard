@@ -264,9 +264,9 @@ function renderPauseAndPresetBanners(data) {
 
   const presetBanner = el("preset-banner")
   if (presetBanner) {
-    const preset = data.preset || "balanced"
+    const preset = data.preset || "everyday"
     const meta = (data.presets || {})[preset]
-    if (preset === "balanced" || !meta) {
+    if (preset === "everyday" || !meta) {
       presetBanner.hidden = true
       presetBanner.replaceChildren()
     } else {
@@ -274,15 +274,15 @@ function renderPauseAndPresetBanners(data) {
       const textCol = node("div", undefined, "alert-banner-text")
       const row = node("div", undefined, "approval-badges")
       row.append(
-        node("span", `PRESET: ${meta.label.toUpperCase()}`, `decision-badge ${preset === "everyday" ? "badge-review" : "badge-neutral"}`),
+        node("span", `PRESET: ${meta.label.toUpperCase()}`, `decision-badge ${preset === "strict" ? "badge-review" : "badge-neutral"}`),
       )
       textCol.append(row, node("span", meta.warning, "alert-banner-detail"))
-      const resetBtn = node("button", "Switch to Balanced", "btn btn-ghost btn-sm")
+      const resetBtn = node("button", "Switch to Everyday Dev", "btn btn-ghost btn-sm")
       resetBtn.type = "button"
       resetBtn.addEventListener("click", async () => {
         try {
-          await api("/v1/preset", { preset: "balanced" })
-          showToast("Switched preset back to Balanced")
+          await api("/v1/preset", { preset: "everyday" })
+          showToast("Switched preset to Everyday Dev")
           render(await api("/v1/status"))
         } catch (error) {
           showToast(error.message, true)
@@ -1158,7 +1158,7 @@ function renderMode(mode, modeUntil = null) {
 }
 
 function renderPreset(preset) {
-  const active = preset || "balanced"
+  const active = preset || "everyday"
   const switcher = el("preset-switcher")
   if (!switcher) return
   switcher.hidden = false

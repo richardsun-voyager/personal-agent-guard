@@ -232,6 +232,7 @@ class TrajectoryAnalysisTests(unittest.TestCase):
         )
         config = Configuration(config_path, self.root / "state")
         guardian = Guardian(config)
+        guardian.preset = "balanced"
         guardian.evaluate(
             "codex",
             {

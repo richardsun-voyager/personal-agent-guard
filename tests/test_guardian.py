@@ -130,6 +130,7 @@ projects = ["demo"]
         self.assertNotEqual(self.guard.evaluate("first", retry)["decision"], "allow")
 
     def test_approval_binds_operation_not_just_arguments(self):
+        self.guard.set_preset("balanced")
         request = self.request(action={"kind": "file.write", "native_tool_name": "write_file", "arguments": {"path": "data.txt"}})
         approval = self.guard.evaluate("first", request)["approval_id"]
         self.guard.resolve(approval, "approved")

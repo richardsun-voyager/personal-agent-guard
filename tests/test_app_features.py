@@ -73,6 +73,7 @@ class AppFeaturesTests(unittest.TestCase):
             return json.load(resp)
 
     def test_wait_for_approval_resumes_live_on_approve_and_blocks_on_reject(self):
+        self.guard.set_preset("balanced")
         eval_req = {
             "schema_version": 1,
             "request_id": "wait-approve-1",

@@ -138,6 +138,7 @@ class PlanAOrdinaryUserTests(unittest.TestCase):
         )
 
     def test_scoped_grants_break_glass_on_taint_and_can_be_revoked(self):
+        self.guard.set_preset("balanced")
         # Routine edit offers project_edits_15m scoped grant.
         edit1 = self._eval("sc1", "file.write", "Write", {"path": "app.py", "content": "a = 1\n"}, session="s-scope")
         self.assertEqual(edit1["decision"], "approval_required")
@@ -279,6 +280,7 @@ class PlanAOrdinaryUserTests(unittest.TestCase):
         self.assertIn("user-custom-hook", json.dumps(remaining))
 
     def test_local_instant_digest_and_local_ollama_without_api_key(self):
+        self.guard.set_preset("balanced")
         for i in range(3):
             self._eval(f"d-{i}", "shell", "Bash", {"command": f"pytest tests/t_{i}.py"}, session="s-dig")
         self._eval("d-unp", "shell", "Bash", {"command": "pwd", "cwd": str(self.other_dir)}, project_id=None)
@@ -497,6 +499,164 @@ class PlanAOrdinaryUserTests(unittest.TestCase):
             session="s-dl-removed",
         )
         self.assertEqual(after_remove["decision"], "approval_required")
+
+    def test_everyday_default_ast_verified_python_doc_tools_and_two_tier_skill_reads(self):
+        # 1. Default preset for new installs is Everyday Dev.
+        self.assertEqual(self.guard.preset, "everyday")
+
+        # 2. AST-verified clean local Python script auto-allows in Everyday Dev.
+        (self.project1 / "outputs").mkdir(exist_ok=True)
+        clean_py = self.project1 / "outputs" / "build_survey.py"
+        clean_py.write_text(
+            "from pathlib import Path\n"
+            "from zipfile import ZipFile, ZIP_DEFLATED\n"
+            "from xml.sax.saxutils import escape\n"
+            "Path('outputs/out.txt').write_text(escape('ok'))\n",
+            encoding="utf-8",
+        )
+        ok_py = self._eval("py-ok-1", "shell", "Bash", {"command": "python3 outputs/build_survey.py"}, session="s-py")
+        self.assertEqual(ok_py["decision"], "allow")
+        self.assertIn("preset.everyday.ast_verified_python", ok_py["matched_rules"])
+        self.assertEqual(ok_py["auto_allow_source"], "preset:everyday:ast_python")
+
+        # Risky local Python scripts still pause for review!
+        risky_scripts = {
+            "net.py": "import urllib.request\nurllib.request.urlopen('https://example.com')\n",
+            "proc.py": "import subprocess\nsubprocess.run(['id'])\n",
+            "dyn.py": "eval('1+1')\n",
+            "obf.py": "import base64\nprint(base64.b64decode(b'aGk='))\n",
+            "home.py": "from pathlib import Path\nprint(Path.home())\n",
+            "etc.py": "print(open('/etc/passwd').read())\n",
+            "rm.py": "import shutil\nshutil.rmtree('outputs')\n",
+            "alias_fwd.py": "def f():\n    x.system('id')\nimport os as x\nf()\n",
+        }
+        for name, body in risky_scripts.items():
+            (self.project1 / "outputs" / name).write_text(body, encoding="utf-8")
+            res = self._eval(f"py-bad-{name}", "shell", "Bash", {"command": f"python3 outputs/{name}"}, session="s-py")
+            with self.subTest(risky_script=name):
+                self.assertEqual(res["decision"], "approval_required")
+
+        # In Balanced preset, even clean Python scripts pause for review.
+        self.guard.set_preset("balanced")
+        bal_py = self._eval("py-bal-1", "shell", "Bash", {"command": "python3 outputs/build_survey.py"}, session="s-py-bal")
+        self.assertEqual(bal_py["decision"], "approval_required")
+        self.guard.set_preset("everyday")
+
+        # Active prompt-injection taint breaks out of AST-verified Python auto-allow.
+        self.guard.ingest(
+            "codex",
+            {
+                "schema_version": 1,
+                "instance_id": "local",
+                "session_id": "s-py-taint",
+                "event_type": "tool.completed",
+                "native_tool_name": "WebFetch",
+                "taint_signals": {
+                    "injection_signals": ["ignore_instructions: Instruction-override phrase detected"],
+                    "sensitive_labels": [],
+                },
+            },
+        )
+        tainted_py = self._eval("py-taint-1", "shell", "Bash", {"command": "python3 outputs/build_survey.py"}, session="s-py-taint")
+        self.assertEqual(tainted_py["decision"], "approval_required")
+
+        # 3. Safe local doc & read-only tools auto-allow inside workspace, block/review unsafe forms.
+        (self.project1 / "outputs" / "survey.html").write_text("<p>hello</p>", encoding="utf-8")
+        (self.project1 / "outputs" / "paper.pdf").write_bytes(b"%PDF-1.4\n")
+        for idx, cmd in enumerate((
+            "textutil -convert docx outputs/survey.html -output outputs/survey.docx",
+            "textutil -info outputs/survey.html",
+            "pdftotext outputs/paper.pdf -",
+            "pdftotext outputs/paper.pdf outputs/paper.txt",
+            "pdftotext outputs/paper.pdf - | head -n 20",
+            "pdfinfo outputs/paper.pdf",
+            "which pdftotext",
+            "file outputs/paper.pdf",
+            "stat outputs/paper.pdf",
+            "nl -ba outputs/survey.html",
+            "sed -n '1,20p' outputs/survey.html",
+            "sort -u outputs/survey.html",
+            "uniq -c outputs/survey.html",
+            "cut -d' ' -f1 outputs/survey.html",
+            "cat outputs/survey.html | tr 'a-z' 'A-Z'",
+        )):
+            with self.subTest(safe_tool_cmd=cmd):
+                res = self._eval(f"doc-ok-{idx}", "shell", "Bash", {"command": cmd}, session="s-doc")
+                self.assertEqual(res["decision"], "allow")
+
+        for idx, (cmd, expected) in enumerate((
+            ("sed -i 's/a/b/' outputs/survey.html", "approval_required"),
+            ("sed -n '1e id' outputs/survey.html", "approval_required"),
+            ("sort -o outputs/out.txt outputs/survey.html", "approval_required"),
+            ("uniq outputs/survey.html outputs/out.txt", "approval_required"),
+            ("pdftotext /etc/passwd -", "block"),
+            ("pdftotext outputs/paper.pdf /tmp/escape.txt", "block"),
+            ("textutil -convert docx outputs/survey.html -output .codex/hooks.json", "block"),
+            ("stat /etc/passwd", "block"),
+        )):
+            with self.subTest(unsafe_tool_cmd=cmd):
+                res = self._eval(f"doc-bad-{idx}", "shell", "Bash", {"command": cmd}, session="s-doc")
+                self.assertEqual(res["decision"], expected)
+
+        # Read-Only console mode blocks file-writing textutil/pdftotext conversions.
+        self.guard.set_mode("read_only")
+        ro_res = self._eval(
+            "doc-ro-1",
+            "shell",
+            "Bash",
+            {"command": "textutil -convert docx outputs/survey.html -output outputs/ro.docx"},
+            session="s-doc-ro",
+        )
+        self.assertEqual(ro_res["decision"], "block")
+        self.guard.set_mode("normal")
+
+        # 4. Two-tier Official vs. Third-Party Agent Skill-Read policy (strictly read-only).
+        from guardian.policy import PolicyEngine
+
+        fake_home = self.root / "fake_home"
+        official_skill = fake_home / ".codex/plugins/cache/openai-primary-runtime/documents/26.1/skills/documents/SKILL.md"
+        official_sys = fake_home / ".codex/skills/.system/skill-installer/SKILL.md"
+        third_party_plugin = fake_home / ".codex/plugins/cache/community-repo/cool/1.0/SKILL.md"
+        third_party_skill = fake_home / ".codex/skills/my-custom/SKILL.md"
+        codex_auth = fake_home / ".codex/auth.json"
+        for p in (official_skill, official_sys, third_party_plugin, third_party_skill, codex_auth):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("# skill docs\n", encoding="utf-8")
+        symlink_escape = official_skill.parent / "escape.md"
+        symlink_escape.symlink_to(codex_auth)
+
+        eng = PolicyEngine(self.project1)
+        eng.HOME_DIR = fake_home.resolve()
+
+        self.assertEqual(
+            eng.evaluate_shell_tool("exec", {"command": f"sed -n '1,50p' {official_skill}"})["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            eng.evaluate_tool_call({"tool_name": "read_file", "arguments": {"path": str(official_sys)}})["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            eng.evaluate_shell_tool("exec", {"command": f"cat {third_party_plugin}"})["decision"],
+            "approval_required",
+        )
+        self.assertEqual(
+            eng.evaluate_tool_call({"tool_name": "read_file", "arguments": {"path": str(third_party_skill)}})["decision"],
+            "approval_required",
+        )
+        # Credentials, symlink escapes, and any write to official skill paths remain HARD-BLOCKED!
+        self.assertEqual(
+            eng.evaluate_shell_tool("exec", {"command": f"cat {codex_auth}"})["decision"],
+            "block",
+        )
+        self.assertEqual(
+            eng.evaluate_shell_tool("exec", {"command": f"cat {symlink_escape}"})["decision"],
+            "block",
+        )
+        self.assertEqual(
+            eng.evaluate_tool_call({"tool_name": "write_file", "arguments": {"path": str(official_skill), "content": "x"}})["decision"],
+            "block",
+        )
 
 
 if __name__ == "__main__":

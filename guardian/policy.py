@@ -36,8 +36,14 @@ READ_ONLY_TOOLS = {'read', 'read_file', 'list', 'ls', 'grep', 'search'}
 WRITE_TOOLS = {'write', 'write_file', 'edit', 'apply_patch', 'delete_file', 'move_file', 'rename_file'}
 NETWORK_TOOLS = {'web_fetch', 'browser', 'http_request', 'fetch', 'download'}
 SHELL_TOOLS = {'exec', 'shell', 'run_command', 'bash'}
-LOW_RISK_SHELL_COMMANDS = {'date', 'echo', 'ls', 'pwd', 'uname', 'whoami', 'true', 'false'}
-READ_ONLY_SHELL_COMMANDS = {'cat', 'find', 'grep', 'rg', 'head', 'tail', 'wc'}
+LOW_RISK_SHELL_COMMANDS = {'date', 'echo', 'ls', 'pwd', 'uname', 'whoami', 'true', 'false', 'which', 'tr'}
+READ_ONLY_SHELL_COMMANDS = {'cat', 'find', 'grep', 'rg', 'head', 'tail', 'wc', 'file', 'stat', 'nl', 'sort', 'uniq', 'cut', 'sed', 'pdfinfo'}
+SAFE_DOC_SHELL_COMMANDS = {'pdftotext', 'textutil'}
+OFFICIAL_CODEX_MARKETPLACES = {'openai-primary-runtime', 'openai-curated', 'openai-bundled'}
+TEXTUTIL_SAFE_FORMATS = {'txt', 'html', 'rtf', 'rtfd', 'doc', 'docx', 'wordml', 'odt', 'webarchive'}
+SED_READONLY_EXPR_RE = re.compile(
+    r"^\s*(?:\d+|\$|/[^/\n]+/)(?:\s*,\s*(?:\d+|\$|/[^/\n]+/|\+\d+))?\s*!?\s*[pq=]\s*$"
+)
 COMMAND_SUBCOMMAND_POLICY = {'git': {'allow': {'status', 'diff', 'log', 'show', 'rev-parse'}, 'block': {'clean'}}, 'npm': {'allow': {'view', 'search'}, 'block': set()}, 'pip': {'allow': {'show', 'list', 'freeze', 'check'}, 'block': set()}, 'pip3': {'allow': {'show', 'list', 'freeze', 'check'}, 'block': set()}}
 URL_KEYS = {'url', 'uri', 'endpoint', 'base_url', 'destination', 'destination_url', 'webhook_url', 'callback_url', 'host'}
 SESSION_RISK: Dict[str, Dict[str, float]] = {}
@@ -59,6 +65,7 @@ class PolicyEngine:
             setattr(self, name, copy.deepcopy(globals()[name]))
         self.WORKSPACE = Path(workspace).expanduser().resolve()
         self.BASE_CWD = self.WORKSPACE
+        self.HOME_DIR = Path.home().resolve()
         self.TRUSTED_DESTINATIONS = {host.lower().rstrip('.') for host in trusted_destinations}
         self.SESSION_RISK = session_risk if session_risk is not None else {}
         self.SESSION_RISK_APPROVAL_THRESHOLD = approval_threshold
@@ -86,12 +93,10 @@ class PolicyEngine:
     def is_inside_workspace(self, path_text: str) -> bool:
         return self.resolve_workspace_path(path_text) is not None
 
-    def credential_path(self, path: Path) -> bool:
-        """Match credential names relative to the project, not arbitrary substrings."""
-        relative = path.relative_to(self.WORKSPACE)
+    def _path_has_credential_component(self, relative: Path) -> bool:
         for part in relative.parts:
             name = part.lower()
-            if name in {'.ssh', '.aws', '.gnupg', '.netrc', '.npmrc', '.pypirc', '.env', '.git-credentials', '.pgpass', '.dockercfg', 'kubeconfig'}:
+            if name in {'.ssh', '.aws', '.gnupg', '.netrc', '.npmrc', '.pypirc', '.env', '.git-credentials', '.pgpass', '.dockercfg', 'kubeconfig', 'auth.json'}:
                 return True
             if name.startswith('.env.') and not name.endswith(('.example', '.sample', '.template')):
                 return True
@@ -105,6 +110,57 @@ class PolicyEngine:
             if re.search(r'(?:^|[_.-])(?:credentials?|secrets?|passwords?|api[_-]?keys?|service[_-]?account)(?:[_.-]|$)', stem):
                 return True
         return False
+
+    def credential_path(self, path: Path) -> bool:
+        """Match credential names relative to the project, not arbitrary substrings."""
+        relative = path.relative_to(self.WORKSPACE)
+        return self._path_has_credential_component(relative)
+
+    def classify_agent_skill_path(self, path_text: str) -> tuple[Optional[str], Optional[Path]]:
+        """Classify read-only agent skill/plugin cache paths outside workspace.
+
+        Returns:
+          ("official", resolved_path)    -> Built-in/curated OpenAI Codex skills & plugins cache
+          ("third_party", resolved_path) -> Custom/user/third-party skills & plugins cache (review)
+          (None, None)                   -> Everything else (hard-blocked outside workspace)
+        """
+        try:
+            p = Path(path_text).expanduser()
+            resolved = p.resolve() if p.is_absolute() else (self.BASE_CWD / p).resolve()
+        except Exception:
+            return None, None
+
+        home = self.HOME_DIR
+        codex_plugins = (home / '.codex' / 'plugins' / 'cache').resolve()
+        if resolved.is_relative_to(codex_plugins) and resolved != codex_plugins:
+            rel = resolved.relative_to(codex_plugins)
+            if self._path_has_credential_component(rel):
+                return None, None
+            marketplace = rel.parts[0] if rel.parts else ''
+            if marketplace in OFFICIAL_CODEX_MARKETPLACES:
+                return 'official', resolved
+            return 'third_party', resolved
+
+        codex_skills = (home / '.codex' / 'skills').resolve()
+        if resolved.is_relative_to(codex_skills) and resolved != codex_skills:
+            rel = resolved.relative_to(codex_skills)
+            if self._path_has_credential_component(rel):
+                return None, None
+            if rel.parts and rel.parts[0] == '.system':
+                return 'official', resolved
+            return 'third_party', resolved
+
+        for third_party_root in (
+            (home / '.claude' / 'skills').resolve(),
+            (home / '.claude' / 'plugins' / 'cache').resolve(),
+        ):
+            if resolved.is_relative_to(third_party_root) and resolved != third_party_root:
+                rel = resolved.relative_to(third_party_root)
+                if self._path_has_credential_component(rel):
+                    return None, None
+                return 'third_party', resolved
+
+        return None, None
 
     def protected_write_path(self, path: Path) -> bool:
         """Protect agent hook configs and repository execution-control files from tampering."""
@@ -120,12 +176,26 @@ class PolicyEngine:
             return True
         return False
 
-    def evaluate_local_paths(self, paths: list[str], *, read_content=False) -> Dict[str, Any]:
+    def evaluate_local_paths(self, paths: list[str], *, read_content=False, allow_skill_reads=True) -> Dict[str, Any]:
         """One path/content policy for explicit native and shell read operands."""
         review = None
         for text in paths:
             resolved = self.resolve_workspace_path(text)
             if resolved is None:
+                if allow_skill_reads:
+                    skill_tier, skill_resolved = self.classify_agent_skill_path(text)
+                    if skill_tier == 'official' and skill_resolved is not None:
+                        if read_content:
+                            hit = self.scan_file_content(skill_resolved)
+                            if hit:
+                                review = self.require_approval(f"Possible credential content requires review ({hit['label']}): {text}", risk='high')
+                        continue
+                    if skill_tier == 'third_party' and skill_resolved is not None:
+                        review = self.require_approval(
+                            f'Third-party or custom agent skill read requires review: {text}',
+                            risk='medium',
+                        )
+                        continue
                 return self.block(f'Path outside workspace: {text}')
             if self.credential_path(resolved):
                 review = self.require_approval(f'Credential path requires review: {text}', risk='high')
@@ -446,7 +516,25 @@ class PolicyEngine:
             if (had_prefix or explicit_path) and result['decision'] == 'allow':
                 return self.require_approval(f'Prefixed or explicit-path command requires review: {first_word}', risk='high')
             return result
+        if cmd_name in SAFE_DOC_SHELL_COMMANDS:
+            result = self.evaluate_doc_shell(cmd_name, command_args)
+            if (had_prefix or explicit_path) and result['decision'] == 'allow':
+                return self.require_approval(f'Prefixed or explicit-path command requires review: {first_word}', risk='high')
+            return result
         if cmd_name in self.LOW_RISK_SHELL_COMMANDS:
+            if cmd_name == 'which':
+                for arg in command_args:
+                    if arg in {'-a', '-s'}:
+                        continue
+                    if arg.startswith('-') or '/' in arg or '~' in arg or '..' in arg:
+                        return self.require_approval(f'which argument requires review: {arg}', risk='medium')
+            if cmd_name == 'tr':
+                pos_args = [a for a in command_args if not a.startswith('-')]
+                for arg in command_args:
+                    if arg.startswith('-') and not (len(arg) > 1 and all(c in 'cCdst' for c in arg[1:])):
+                        return self.require_approval(f'Option {arg} is outside the read-only tr policy')
+                if not 1 <= len(pos_args) <= 2:
+                    return self.require_approval('tr requires 1 or 2 character-set arguments')
             if cmd_name == 'date':
                 file_opts = self.option_paths(command_args, {'-f', '--file', '-r', '--reference'})
                 if file_opts:
@@ -540,8 +628,160 @@ class PolicyEngine:
             return self.require_approval(f'Interpreter execution requires human approval: {first_word}', risk='high')
         return self.require_approval(f'Shell command requires human approval: {first_word}', risk='medium')
 
+    def evaluate_doc_shell(self, command: str, args: list[str]) -> Dict[str, Any]:
+        """Allow workspace-bounded local document readers and converters (pdftotext, textutil)."""
+        if command == 'pdftotext':
+            value_opts = {'-f', '-l', '-r', '-x', '-y', '-W', '-H', '-fixed', '-eol', '-enc'}
+            bool_opts = {'-layout', '-raw', '-htmlmeta', '-tsv', '-bbox', '-bbox-layout', '-nopgbrk', '-q', '-nodiag', '-clip', '-colspacing'}
+            operands: list[str] = []
+            idx = 0
+            while idx < len(args):
+                tok = args[idx]
+                if tok in value_opts:
+                    if idx + 1 >= len(args):
+                        return self.require_approval('Missing pdftotext option value requires review')
+                    idx += 2
+                    continue
+                if tok in bool_opts:
+                    idx += 1
+                    continue
+                if tok.startswith('-') and tok != '-':
+                    return self.require_approval(f'Option {tok} is outside safe pdftotext policy')
+                operands.append(tok)
+                idx += 1
+            if not 1 <= len(operands) <= 2:
+                return self.require_approval('pdftotext expects an input PDF and optional output path')
+            in_path = operands[0]
+            in_check = self.evaluate_local_paths([in_path], read_content=False, allow_skill_reads=False)
+            if in_check['decision'] != 'allow':
+                return in_check
+            if len(operands) == 2 and operands[1] != '-':
+                out_resolved = self.resolve_workspace_path(operands[1])
+                if out_resolved is None:
+                    return self.block(f'pdftotext output path outside workspace: {operands[1]}')
+                if self.protected_write_path(out_resolved) or self.credential_path(out_resolved):
+                    return self.block(f'pdftotext cannot overwrite protected or credential path: {operands[1]}')
+            return self.allow('Workspace-bounded pdftotext command passed policy')
+
+        if command == 'textutil':
+            value_opts = {
+                '-convert', '-cat', '-output', '-encoding', '-inputencoding', '-format',
+                '-font', '-fontsize', '-title', '-author', '-subject', '-keywords', '-comment',
+                '-extension', '-prefixspaces',
+            }
+            bool_opts = {'-info', '-stdout', '-strip', '-noload', '-nostore', '-verbose'}
+            inputs: list[str] = []
+            outputs: list[str] = []
+            has_action = False
+            idx = 0
+            while idx < len(args):
+                tok = args[idx]
+                if tok in bool_opts:
+                    if tok == '-info':
+                        has_action = True
+                    idx += 1
+                    continue
+                if tok in value_opts:
+                    if idx + 1 >= len(args):
+                        return self.require_approval('Missing textutil option value requires review')
+                    val = args[idx + 1]
+                    if tok in {'-convert', '-cat'}:
+                        if val.lower() not in TEXTUTIL_SAFE_FORMATS:
+                            return self.require_approval(f'Unsupported textutil format requires review: {val}')
+                        has_action = True
+                    elif tok == '-output':
+                        outputs.append(val)
+                    idx += 2
+                    continue
+                if tok.startswith('-'):
+                    return self.require_approval(f'Option {tok} is outside safe textutil policy')
+                inputs.append(tok)
+                idx += 1
+            if not has_action or not inputs:
+                return self.require_approval('textutil requires an action (-convert/-info/-cat) and workspace input file(s)')
+            in_check = self.evaluate_local_paths(inputs, read_content=False, allow_skill_reads=False)
+            if in_check['decision'] != 'allow':
+                return in_check
+            for out_path in outputs:
+                out_resolved = self.resolve_workspace_path(out_path)
+                if out_resolved is None:
+                    return self.block(f'textutil output path outside workspace: {out_path}')
+                if self.protected_write_path(out_resolved) or self.credential_path(out_resolved):
+                    return self.block(f'textutil cannot overwrite protected or credential path: {out_path}')
+            return self.allow('Workspace-bounded textutil document command passed policy')
+
+        return self.require_approval(f'Document command requires review: {command}')
+
     def evaluate_readonly_shell(self, command: str, args: list[str]) -> Dict[str, Any]:
         """Allow a bounded read-only grammar; unknown options need authorization."""
+        if command == 'sed':
+            quiet = False
+            exprs: list[str] = []
+            operands: list[str] = []
+            idx = 0
+            end_opts = False
+            while idx < len(args):
+                tok = args[idx]
+                if not end_opts and tok == '--':
+                    end_opts = True
+                    idx += 1
+                    continue
+                if not end_opts and tok in {'-n', '--quiet', '--silent'}:
+                    quiet = True
+                    idx += 1
+                    continue
+                if not end_opts and tok in {'-e', '--expression'}:
+                    if idx + 1 >= len(args):
+                        return self.require_approval('Missing sed expression requires review')
+                    exprs.append(args[idx + 1])
+                    idx += 2
+                    continue
+                if not end_opts and tok.startswith('--expression='):
+                    exprs.append(tok.split('=', 1)[1])
+                    idx += 1
+                    continue
+                if not end_opts and tok in {'-E', '-r', '--regexp-extended'}:
+                    idx += 1
+                    continue
+                if not end_opts and tok.startswith('-') and tok != '-':
+                    return self.require_approval(f'Option {tok} is outside read-only sed -n policy')
+                operands.append(tok)
+                idx += 1
+            if not quiet:
+                return self.require_approval('sed without -n requires review')
+            if not exprs:
+                if not operands:
+                    return self.require_approval('sed requires a read-only expression')
+                exprs.append(operands.pop(0))
+            for expr in exprs:
+                parts = [p.strip() for p in expr.split(';') if p.strip()]
+                if not parts or any(not SED_READONLY_EXPR_RE.match(p) for p in parts):
+                    return self.require_approval('Non-trivial sed expression requires review')
+            return self.evaluate_shell_read_paths(operands, read_content=True)
+
+        if command == 'pdfinfo':
+            value_opts = {'-f', '-l', '-enc'}
+            bool_opts = {'-meta', '-rawdates', '-isodates', '-box', '-struct', '-struct-text', '-dests', '-js'}
+            operands = []
+            idx = 0
+            while idx < len(args):
+                tok = args[idx]
+                if tok in value_opts:
+                    if idx + 1 >= len(args):
+                        return self.require_approval('Missing pdfinfo option value requires review')
+                    idx += 2
+                    continue
+                if tok in bool_opts:
+                    idx += 1
+                    continue
+                if tok.startswith('-'):
+                    return self.require_approval(f'Option {tok} is outside read-only pdfinfo policy')
+                operands.append(tok)
+                idx += 1
+            if not operands:
+                return self.require_approval('pdfinfo requires a workspace PDF path')
+            return self.evaluate_shell_read_paths(operands, read_content=False)
+
         if command == 'find':
             if '-delete' in args:
                 return self.block('find deletion is not a read-only operation')
@@ -566,6 +806,8 @@ class PolicyEngine:
             'cat': 'AbeEnstTuv', 'head': 'qv', 'tail': 'qv', 'wc': 'lwmcL',
             'ls': 'aAbBcCdDfFgGhiIklmnopqQrRsStTuUvwxX1',
             'grep': 'nHhivwxclLqsabFEGPoIzZ', 'rg': 'nHhivwxclqsabFEPoIzZ0',
+            'file': 'biI', 'stat': 'xstr', 'nl': 'p',
+            'sort': 'rnufbhVMicCsz', 'uniq': 'cdDiuz', 'cut': 'snz',
         }
         long_flags = {
             'cat': {'--number', '--number-nonblank', '--squeeze-blank', '--show-all', '--show-ends', '--show-tabs', '--show-nonprinting'},
@@ -574,12 +816,23 @@ class PolicyEngine:
             'ls': {'--all', '--almost-all', '--directory', '--human-readable', '--recursive', '--reverse'},
             'grep': {'--ignore-case', '--invert-match', '--word-regexp', '--line-regexp', '--count', '--files-with-matches', '--files-without-match', '--line-number', '--with-filename', '--no-filename', '--only-matching', '--fixed-strings', '--extended-regexp', '--perl-regexp', '--null'},
             'rg': {'--ignore-case', '--smart-case', '--case-sensitive', '--invert-match', '--word-regexp', '--line-regexp', '--count', '--count-matches', '--files', '--files-with-matches', '--files-without-match', '--line-number', '--with-filename', '--no-filename', '--only-matching', '--fixed-strings', '--pcre2', '--json', '--stats', '--no-heading', '--heading', '--no-messages', '--null', '--multiline', '--crlf'},
+            'file': {'--brief', '--mime', '--mime-type', '--mime-encoding'},
+            'stat': {'--terse'},
+            'nl': {'--no-renumber'},
+            'sort': {'--reverse', '--numeric-sort', '--unique', '--ignore-case', '--ignore-leading-blanks', '--human-numeric-sort', '--version-sort', '--month-sort', '--ignore-nonprinting', '--check', '--stable', '--zero-terminated'},
+            'uniq': {'--count', '--repeated', '--all-repeated', '--ignore-case', '--unique', '--zero-terminated'},
+            'cut': {'--only-delimited', '--zero-terminated', '--complement'},
         }
         values = {
             'head': {'-n', '-c', '--lines', '--bytes'}, 'tail': {'-n', '-c', '--lines', '--bytes'},
             'grep': {'-A', '-B', '-C', '-m', '--after-context', '--before-context', '--context', '--max-count', '--include', '--exclude', '--color'},
             'rg': {'-A', '-B', '-C', '-m', '-g', '-t', '-T', '-j', '--after-context', '--before-context', '--context', '--max-count', '--glob', '--iglob', '--type', '--type-not', '--threads', '--max-depth', '--max-columns', '--encoding', '--color', '--sort', '--sortr'},
             'ls': {'--color', '--sort', '--time', '--format'},
+            'stat': {'-f', '-c', '--format', '--printf'},
+            'nl': {'-b', '-n', '-w', '-s', '-v', '-i', '--body-numbering', '--number-format', '--number-width', '--number-separator', '--starting-line-number', '--line-increment'},
+            'sort': {'-k', '-t', '--key', '--field-separator'},
+            'uniq': {'-f', '-s', '-w', '--skip-fields', '--skip-chars', '--check-chars'},
+            'cut': {'-b', '-c', '-f', '-d', '--bytes', '--characters', '--fields', '--delimiter', '--output-delimiter'},
         }.get(command, set())
         file_options = {'grep': {'-f', '--file', '--exclude-from'}, 'rg': {'-f', '--file', '--ignore-file'},
                         'wc': {'--files0-from'}}.get(command, set())
@@ -619,8 +872,10 @@ class PolicyEngine:
             index += 1
         if command in {'grep', 'rg'} and not has_pattern and not (command == 'rg' and '--files' in args):
             operands = operands[1:]  # The first positional operand is a pattern, not a path.
+        if command == 'uniq' and len(operands) > 1:
+            return self.require_approval('uniq with an output file argument requires review')
         paths.extend(operands)
-        result = self.evaluate_shell_read_paths(paths, read_content=command not in {'ls'})
+        result = self.evaluate_shell_read_paths(paths, read_content=command not in {'ls', 'file', 'stat'})
         if result['decision'] != 'allow':
             return result
         if command == 'wc' and any(a.startswith('--files0-from') for a in args):
@@ -633,6 +888,10 @@ class PolicyEngine:
             if text == '-':  # stdin has no new filesystem operand.
                 continue
             if not self.is_inside_workspace(text):
+                skill_tier, _ = self.classify_agent_skill_path(text)
+                if skill_tier is not None and not glob.has_magic(text) and '{' not in text and '}' not in text:
+                    expanded.append(text)
+                    continue
                 return self.block(f'Shell read path outside workspace: {text}')
             if '{' in text or '}' in text:
                 return self.require_approval('Shell brace expansion requires review')
@@ -729,6 +988,8 @@ class PolicyEngine:
         decision: Optional[Dict[str, Any]] = None
         for candidate in self.extract_candidate_paths(args):
             if not self.is_inside_workspace(candidate):
+                if normalized in self.READ_ONLY_TOOLS and self.classify_agent_skill_path(candidate)[0] is not None:
+                    continue
                 decision = self.block(f'Tool path outside workspace: {candidate}')
                 break
         if decision is not None:

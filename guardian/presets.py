@@ -18,6 +18,7 @@ Design invariant: "Quiet on routine work, loud on real risk, never override hard
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 import re
 import shlex
@@ -26,6 +27,14 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .prompt_injection import detect_url_exfiltration
+from .static_analysis import (
+    MAX_ANALYSIS_BYTES,
+    PERSISTENCE_PATH_RE,
+    PYTHON_NETWORK_MODULES,
+    PYTHON_OBFUSCATION_MODULES,
+    PYTHON_PROCESS_MODULES,
+    SENSITIVE_CODE_REF_RE,
+)
 
 
 PROTECTION_PRESETS = ("everyday", "balanced", "strict")
@@ -38,18 +47,18 @@ PROJECT_EDITS_TTL_SECONDS = 900.0
 PRESET_METADATA: dict[str, dict[str, str]] = {
     "everyday": {
         "label": "Everyday Dev",
-        "tagline": "Fewer popups for normal code edits and test runs; still stops for secrets, network, and risky code.",
+        "tagline": "Default: auto-allows routine edits, safe tests, AST-verified local Python scripts, and trusted-domain GET downloads; still stops for secrets, unknown sites, risky code, and taint.",
         "warning": (
-            "Routine code edits and safe test/lint commands inside your protected folders run automatically. "
-            "Guardian still blocks outside folders, .codex/.git configs, and destructive commands—and still stops "
-            "you with warnings for credentials, network calls, suspicious AST code patterns, or prompt injection."
+            "Routine workspace edits, safe test/lint/doc commands, AST-verified local Python scripts (zero network/subprocess/eval/secrets), "
+            "and GET-only HTTPS downloads from Trusted Domains run automatically. Guardian still blocks outside folders, .codex/.git configs, "
+            "and destructive commands—and still stops you for credentials, unknown sites, risky AST patterns, or prompt injection."
         ),
     },
     "balanced": {
         "label": "Balanced",
-        "tagline": "Default safety: auto-allows safe reads/searches and GET downloads from trusted domains; asks before edits, scripts, and unknown sites.",
+        "tagline": "Extra review: auto-allows safe reads/doc tools and GET downloads from trusted domains; asks before file edits, Python scripts, and unknown sites.",
         "warning": (
-            "Reads, read-only git/search commands, and GET-only HTTPS downloads from your Trusted Domains run automatically. "
+            "Reads, read-only git/search/doc tools, and GET-only HTTPS downloads from your Trusted Domains run automatically. "
             "All file edits, scripts, and downloads from unknown domains pause for your review."
         ),
     },
@@ -317,6 +326,183 @@ def _tokens_stay_inside_workspace(tokens: list[str], engine: Any) -> bool:
         if tok.startswith(("/", "./", "../", "~")) and not engine.is_inside_workspace(tok):
             return False
     return True
+
+
+PYTHON_UNSAFE_AUTO_MODULES = (
+    PYTHON_NETWORK_MODULES
+    | PYTHON_OBFUSCATION_MODULES
+    | PYTHON_PROCESS_MODULES
+    | {
+        "ssl", "webbrowser", "multiprocessing", "importlib", "builtins", "runpy",
+        "code", "codeop", "signal", "fcntl", "mmap", "termios", "resource",
+        "posix", "nt", "pickle", "shelve", "dill",
+    }
+)
+PYTHON_UNSAFE_AUTO_CALLS = {
+    "eval", "exec", "compile", "__import__", "getattr", "setattr", "delattr",
+    "globals", "locals", "vars", "breakpoint", "input",
+    "os.system", "os.popen", "os.fork", "os.kill", "os.remove", "os.unlink",
+    "os.rmdir", "os.removedirs", "os.chmod", "os.chown", "os.symlink", "os.link",
+    "os.setuid", "os.setgid", "os.putenv", "os.getenv", "os.environ.get",
+    "os.path.expanduser", "os.expanduser",
+    "shutil.rmtree", "shutil.chown",
+}
+PYTHON_UNSAFE_AUTO_METHODS = {
+    "unlink", "rmdir", "chmod", "symlink_to", "hardlink_to", "home", "expanduser",
+}
+PYTHON_UNSAFE_DUNDER_ATTRS = {
+    "__builtins__", "__subclasses__", "__globals__", "__import__", "__code__", "__loader__",
+}
+PYTHON_HOST_ESCAPE_PREFIXES = (
+    "/etc/", "/users/", "/home/", "/tmp/", "/private/", "/var/", "/root/",
+    "/proc/", "/sys/", "/dev/", "/library/", "/system/", "/applications/",
+)
+PYTHON_SAFE_INTERP_FLAGS = {"-u", "-B", "-E", "-s", "-S", "-O", "-OO"}
+
+
+def _ast_dotted_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        parent = _ast_dotted_name(node.value)
+        return f"{parent}.{node.attr}" if parent else node.attr
+    return ""
+
+
+def _ast_resolve_alias(name: str, aliases: dict[str, str]) -> str:
+    if name in aliases:
+        return aliases[name]
+    if "." in name:
+        head, rest = name.split(".", 1)
+        if head in aliases:
+            return f"{aliases[head]}.{rest}"
+    return name
+
+
+def _string_escapes_workspace(value: str, workspace_str: str) -> bool:
+    s = value.strip()
+    if not s:
+        return False
+    if SENSITIVE_CODE_REF_RE.search(s) or PERSISTENCE_PATH_RE.search(s):
+        return True
+    if s.startswith("~/") or s == "~":
+        return True
+    if re.search(r"(?:^|/)\.\.(?:/|$)", s):
+        return True
+    low = s.lower()
+    if any(low.startswith(prefix) for prefix in PYTHON_HOST_ESCAPE_PREFIXES):
+        ws_norm = workspace_str.rstrip("/").lower()
+        if not (low == ws_norm or low.startswith(ws_norm + "/")):
+            return True
+    return False
+
+
+def is_everyday_safe_python_script(
+    command: str,
+    static_result: dict[str, Any],
+    engine: Any,
+) -> tuple[bool, str]:
+    """Return (True, script_label) if `command` runs a clean, AST-verified workspace .py script.
+
+    Requires zero Layer-1 static findings AND passes an additional strict Python AST audit:
+    no network/subprocess/obfuscation/dynamic-exec/reflection imports, no destructive or
+    permission-changing OS calls, no Path.home()/expanduser, and no outside-workspace paths.
+    """
+    if not command or not command.strip() or SHELL_META_RE.search(command):
+        return False, ""
+    if static_result.get("findings"):
+        return False, ""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False, ""
+    if len(tokens) < 2:
+        return False, ""
+
+    first = tokens[0]
+    if "=" in first or "/" in first or first.startswith("~"):
+        return False, ""
+    if first.lower() not in {"python", "python3"}:
+        return False, ""
+
+    idx = 1
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        if tokens[idx] not in PYTHON_SAFE_INTERP_FLAGS:
+            return False, ""
+        idx += 1
+    if idx >= len(tokens):
+        return False, ""
+
+    script_arg = tokens[idx]
+    script_args = tokens[idx + 1 :]
+    if not script_arg.lower().endswith(".py"):
+        return False, ""
+    if not _tokens_stay_inside_workspace(script_args, engine):
+        return False, ""
+    if engine.contains_sensitive_text(" ".join(tokens[1:])):
+        return False, ""
+
+    raw_candidate = Path(script_arg).expanduser()
+    raw_path = raw_candidate if raw_candidate.is_absolute() else (engine.BASE_CWD / raw_candidate)
+    if raw_path.is_symlink():
+        return False, ""
+    resolved = engine.resolve_workspace_path(script_arg)
+    if resolved is None or not resolved.is_file():
+        return False, ""
+    if engine.protected_write_path(resolved) or engine.credential_path(resolved):
+        return False, ""
+    try:
+        if resolved.stat().st_size > MAX_ANALYSIS_BYTES:
+            return False, ""
+        source = resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False, ""
+
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False, ""
+
+    aliases: dict[str, str] = {}
+    nodes = list(ast.walk(tree))
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if root in PYTHON_UNSAFE_AUTO_MODULES:
+                    return False, ""
+                aliases[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                root = node.module.split(".")[0]
+                if root in PYTHON_UNSAFE_AUTO_MODULES:
+                    return False, ""
+                for alias in node.names:
+                    aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+
+    workspace_str = str(engine.WORKSPACE)
+    for node in nodes:
+        if isinstance(node, ast.Attribute):
+            if node.attr in PYTHON_UNSAFE_DUNDER_ATTRS:
+                return False, ""
+            dotted = _ast_resolve_alias(_ast_dotted_name(node), aliases)
+            if dotted in {"os.environ", "os.environb"}:
+                return False, ""
+        elif isinstance(node, ast.Name):
+            if node.id in PYTHON_UNSAFE_DUNDER_ATTRS:
+                return False, ""
+        elif isinstance(node, ast.Call):
+            dotted = _ast_resolve_alias(_ast_dotted_name(node.func), aliases)
+            leaf = dotted.split(".")[-1] if dotted else ""
+            if dotted in PYTHON_UNSAFE_AUTO_CALLS or dotted.startswith(("os.exec", "os.spawn", "subprocess.")):
+                return False, ""
+            if leaf in PYTHON_UNSAFE_AUTO_METHODS:
+                return False, ""
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if _string_escapes_workspace(node.value, workspace_str):
+                return False, ""
+
+    return True, script_arg
 
 
 def is_everyday_safe_shell(command: str, engine: Any) -> tuple[bool, str]:
@@ -671,6 +857,22 @@ def apply_preset_and_scoped_grants(
                         "decision": "allow",
                         "reason": f"Auto-allowed dev/test command ({label}) under Everyday Dev preset",
                         "auto_allow_source": "preset:everyday",
+                    },
+                    extra_rules,
+                    warnings,
+                    None,
+                )
+            ok_py, script_label = is_everyday_safe_python_script(cmd, static_result, engine)
+            if ok_py:
+                extra_rules.append("preset.everyday.ast_verified_python")
+                warnings.append(
+                    f"Auto-allowed AST-verified local Python script ({script_label}): no network, subprocess, eval, or secret capabilities detected."
+                )
+                return (
+                    {
+                        "decision": "allow",
+                        "reason": f"Auto-allowed AST-verified local Python script ({script_label}) under Everyday Dev preset",
+                        "auto_allow_source": "preset:everyday:ast_python",
                     },
                     extra_rules,
                     warnings,

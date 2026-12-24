@@ -24,9 +24,9 @@
       </div>
       <div class="topbar-meta">
         <div id="preset-switcher" class="mode-group" role="group" aria-label="Protection preset" hidden>
-          <button type="button" class="preset-btn" data-preset="everyday" title="Auto-allows routine code edits & safe tests; still warns/stops on risky code, secrets, network, and taint">Everyday Dev</button>
-          <button type="button" class="preset-btn is-active" data-preset="balanced" title="Default: asks before file edits, scripts, and external network">Balanced</button>
-          <button type="button" class="preset-btn" data-preset="strict" title="Maximum review: escalates mkdir, network, and medium code signals">Strict</button>
+          <button type="button" class="preset-btn is-active" data-preset="everyday" title="Default: auto-allows routine edits, safe tools, AST-verified local Python, and trusted-domain GET downloads; still stops on risk">Everyday Dev</button>
+          <button type="button" class="preset-btn" data-preset="balanced" title="Extra review: asks before file edits, Python scripts, and unknown downloads">Balanced</button>
+          <button type="button" class="preset-btn" data-preset="strict" title="Maximum review: escalates mkdir, downloads, and medium code signals">Strict</button>
         </div>
         <div id="mode-switcher" class="mode-group" role="group" aria-label="Guardian protection mode" hidden>
           <button type="button" class="mode-btn is-active" data-mode="normal">Normal</button>

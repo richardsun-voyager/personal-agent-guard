@@ -57,8 +57,8 @@ class Guardian:
         self.mode = saved_mode if saved_mode in GUARD_MODES else "normal"
         saved_until = self.store.get_setting("mode_until", None)
         self.mode_until = float(saved_until) if isinstance(saved_until, (int, float)) else None
-        saved_preset = self.store.get_setting("preset", "balanced")
-        self.preset = saved_preset if saved_preset in PROTECTION_PRESETS else "balanced"
+        saved_preset = self.store.get_setting("preset", "everyday")
+        self.preset = saved_preset if saved_preset in PROTECTION_PRESETS else "everyday"
         self.last_pause_notify = 0.0
         self.engines = {}
         self.last_prune = 0
@@ -285,7 +285,13 @@ class Guardian:
             result = engine.evaluate_tool_call({"tool_name": tool, "arguments": action["arguments"]})
             rules = [f"baseline.{action['kind']}.{result['decision']}"]
             if self.mode == "read_only":
-                if action["kind"] not in {"file.read", "file.search", "shell"} or result["decision"] != "allow":
+                reason_l = str(result.get("reason") or "").lower()
+                writes_in_shell = (
+                    action["kind"] == "shell"
+                    and any(tag in reason_l for tag in ("mkdir", "textutil", "pdftotext"))
+                    and " -info" not in f" {str(action['arguments'].get('command') or '')}"
+                )
+                if action["kind"] not in {"file.read", "file.search", "shell"} or result["decision"] != "allow" or writes_in_shell:
                     result = {"decision": "block", "reason": "Guardian is in Read-Only mode (writes, execution, and network blocked)"}
                     rules.append("console.mode.read_only")
             project_profile = self.config.projects[project].get("profile")

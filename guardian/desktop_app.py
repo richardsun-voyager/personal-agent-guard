@@ -128,7 +128,7 @@ def apply_setup_choices(
     cfg: Path,
     folder: str,
     hooks: list[str],
-    preset: str = "balanced",
+    preset: str = "everyday",
     trusted_domains: list[str] | None = None,
     start_at_login: bool = False,
     disable_codex_web_search: bool | None = None,
@@ -151,7 +151,7 @@ def apply_setup_choices(
     else:
         resolved = setup_agent.installer.default_workspace_path()
 
-    selected_preset = preset if preset in PROTECTION_PRESETS else "balanced"
+    selected_preset = preset if preset in PROTECTION_PRESETS else "everyday"
     clean_hosts = [str(h).strip() for h in (trusted_domains or []) if str(h).strip()]
     clean_hooks = list(hooks or [])
 
@@ -368,11 +368,11 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         p_box = tk.Frame(win, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
         p_box.pack(fill="x", padx=18, pady=(0, 10))
         tk.Label(p_box, text="3. Protection Preset", bg=CARD, fg=TEXT, font=("Sans", 9, "bold")).pack(anchor="w", pady=(0, 4))
-        preset_var = tk.StringVar(value="balanced")
+        preset_var = tk.StringVar(value="everyday")
         for key, desc in (
-            ("everyday", "Everyday Dev — fewer popups for edits & tests; still warns/stops on risk"),
-            ("balanced", "Balanced (Recommended) — allows safe reads; asks before edits & scripts"),
-            ("strict", "Strict — maximum review for edits, scripts, mkdir & external reads"),
+            ("everyday", "Everyday Dev (Recommended — default) — auto-allows edits, safe tools & AST-clean Python; still stops on risk"),
+            ("balanced", "Balanced — allows safe reads & doc tools; asks before edits & Python scripts"),
+            ("strict", "Strict — maximum review for edits, scripts, mkdir & external downloads"),
         ):
             tk.Radiobutton(
                 p_box,
@@ -1080,7 +1080,7 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         service_btn_var.set("Stop Service")
         mode = snap.get("mode", "normal")
         mode_until = snap.get("mode_until")
-        preset = snap.get("preset", "balanced")
+        preset = snap.get("preset", "everyday")
         mode_labels = {"normal": ("● Online · Normal", TEAL), "read_only": ("● Read-Only", AMBER), "paused": ("● PAUSED", ROSE)}
         lbl, color = mode_labels.get(mode, ("● Online", TEAL))
         if mode == "paused" and mode_until:

@@ -215,6 +215,7 @@ class GuardianApprovalHardeningTests(unittest.TestCase):
                         },
                     }
 
+                guardian.set_preset("balanced")
                 first = guardian.evaluate("codex", req("r1", "script.py", "print('review me')"))
                 dup = guardian.evaluate("codex", req("r2", "script.py", "print('review me')"))
                 self.assertEqual(first["decision"], "approval_required")
