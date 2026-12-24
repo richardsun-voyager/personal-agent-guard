@@ -36,6 +36,7 @@ class PlanAOrdinaryUserTests(unittest.TestCase):
 
         self.config_path = self.root / "guardian.local.toml"
         self.config_path.write_text(
+            f'state_dir = {json.dumps(str(self.root / "state"))}\n'
             f'[projects.proj1]\nroot = {json.dumps(str(self.project1))}\n'
             '[profiles.default]\ntrusted_destinations = ["docs.example.com"]\n'
             '[clients.codex]\nprofile = "default"\nprojects = ["proj1"]\n'
@@ -349,6 +350,27 @@ class PlanAOrdinaryUserTests(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["hooks"]["claude-code"], "installed")
         self.assertEqual(res["hooks"]["opencode"], "installed")
+
+    def test_desktop_setup_wizard_applies_folder_hooks_preset_and_trusted_domains(self):
+        from guardian.desktop_app import apply_setup_choices
+
+        wizard_dir = self.root / "wizard_project"
+        res = apply_setup_choices(
+            cfg=self.config_path,
+            folder=str(wizard_dir),
+            hooks=["codex", "claude-code"],
+            preset="everyday",
+            trusted_domains=["docs.python.org"],
+            start_at_login=False,
+            port=self.server.server_port,
+        )
+        self.assertTrue(wizard_dir.is_dir())
+        self.assertEqual(res["preset"], "everyday")
+        self.assertTrue((wizard_dir / ".codex/hooks.json").is_file())
+        self.assertTrue((wizard_dir / ".claude/settings.json").is_file())
+        self.assertEqual(self.guard.preset, "everyday")
+        self.guard.reload_config()
+        self.assertIn("docs.python.org", self.guard.config.policy("default")["trusted_destinations"])
 
 
 if __name__ == "__main__":

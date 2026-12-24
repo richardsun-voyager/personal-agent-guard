@@ -31,14 +31,19 @@ bash install.sh --yes
   bash install.sh --yes --project "/path/to/your/project"
   ```
 
-### Step 2 — Start the service & open the web console
+### Step 2 — Start the service (choose Desktop GUI or Web Console)
 
+**Option A — Guided Desktop Interface (pick folder, hooks, preset & options visually):**
+```bash
+bash launch-app.sh
+```
+- Opens the **Setup Wizard** (pre-filled with `~/guardian-workspace` or **Browse…** for any repo), lets you pick which hooks to install (**Codex CLI**, **Claude Code**, **OpenCode**), choose your **Protection Preset** (**Everyday Dev**, **Balanced**, **Strict**), add **Trusted HTTPS Domains**, and toggle **Start at login**—then starts Guardian and opens the live approval window.
+
+**Option B — Terminal / Web Console only:**
 ```bash
 bash start.sh
 ```
-
-- Starts Guardian locally at **`http://127.0.0.1:8765`** and opens the unlocked web console in your browser.
-- If you skipped Step 1 (or removed `config/guardian.local.toml`), `bash start.sh` automatically creates `~/guardian-workspace` and a ready-to-use config before starting.
+- Starts Guardian locally at **`http://127.0.0.1:8765`** (automatically creating `~/guardian-workspace` if unconfigured) and opens the unlocked web console in your browser.
 
 ### Step 3 — Connect your AI agent to a project folder
 

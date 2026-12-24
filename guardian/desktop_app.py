@@ -95,10 +95,17 @@ def _autostart_entry_path() -> Path:
     return Path.home() / ".config/autostart/personal-ai-guardian.desktop"
 
 
-def toggle_start_at_login(enable: bool) -> bool:
-    """Enable or disable background Guardian start at user login."""
+def toggle_start_at_login(enable: bool, *, cfg: Path | None = None) -> bool:
+    """Enable or disable background Guardian start at user login (Linux & macOS)."""
     entry = _autostart_entry_path()
     if not enable:
+        if sys.platform == "darwin" and entry.exists():
+            import subprocess
+            subprocess.run(
+                ["launchctl", "bootout", f"gui/{os.getuid()}/local.agent-guardian"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
         if entry.exists():
             entry.unlink()
         return False
@@ -106,7 +113,109 @@ def toggle_start_at_login(enable: bool) -> bool:
         inst = _load_script("guardian_desktop_inst_auto", "scripts/install_desktop_app.py")
         inst.install_linux_desktop_entries(ROOT, autostart=True)
         return True
+    if sys.platform == "darwin":
+        manage = _load_script("guardian_manage_auto", "scripts/manage.py")
+        inst = _load_script("guardian_inst_auto", "scripts/install.py")
+        target_cfg = cfg or (ROOT / "config/guardian.local.toml")
+        if target_cfg.exists():
+            inst.install_background(manage.guardian_python(), target_cfg)
+        return entry.exists()
     return entry.exists()
+
+
+def apply_setup_choices(
+    *,
+    cfg: Path,
+    folder: str,
+    hooks: list[str],
+    preset: str = "balanced",
+    trusted_domains: list[str] | None = None,
+    start_at_login: bool = False,
+    port: int = DEFAULT_PORT,
+) -> dict:
+    """Apply Desktop Setup Wizard selections: folder, hooks, preset, trusted domains, and service."""
+    from .config_editor import add_project, update_trusted_destinations
+    from .health_check import repair_project_hooks
+    from .presets import PROTECTION_PRESETS
+
+    manage = _load_script("guardian_manage_setup", "scripts/manage.py")
+    setup_agent = _load_script("guardian_setup_wizard", "scripts/setup_agent.py")
+
+    raw_folder = str(folder or "").strip()
+    if raw_folder:
+        target_dir = Path(raw_folder).expanduser()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        resolved = setup_agent.installer.project_path(str(target_dir))
+    else:
+        resolved = setup_agent.installer.default_workspace_path()
+
+    selected_preset = preset if preset in PROTECTION_PRESETS else "balanced"
+    clean_hosts = [str(h).strip() for h in (trusted_domains or []) if str(h).strip()]
+    clean_hooks = list(hooks or [])
+
+    if cfg.exists() and manage.is_healthy(port):
+        state_dir = manage.state_dir_for(cfg)
+        token = manage.read_token(state_dir) or ""
+        if token:
+            res_proj = api_request(
+                port,
+                token,
+                "/v1/config/projects",
+                {"root": str(resolved), "install_hooks": clean_hooks},
+            )
+            project_id = res_proj["project_id"]
+            hook_results = res_proj.get("hooks") or {}
+            for host in clean_hosts:
+                api_request(port, token, "/v1/config/trusted-destinations", {"profile": "default", "add": host})
+            api_request(port, token, "/v1/preset", {"preset": selected_preset})
+            if start_at_login:
+                try:
+                    toggle_start_at_login(True, cfg=cfg)
+                except Exception:
+                    pass
+            return {
+                "project_id": project_id,
+                "root": str(resolved),
+                "hooks": hook_results,
+                "preset": selected_preset,
+                "state_dir": str(state_dir),
+            }
+
+    if not cfg.exists():
+        setup_agent.ensure_project_and_client(cfg, [resolved], "claude-code")
+        project_id = "project_1"
+    else:
+        project_id, resolved, _ = add_project(cfg, str(resolved))
+
+    for host in clean_hosts:
+        update_trusted_destinations(cfg, profile="default", add=host)
+
+    _, state_dir = setup_agent.ensure_runtime(cfg)
+    hook_results = repair_project_hooks(resolved, clean_hooks, state_dir) if clean_hooks else {}
+
+    if start_at_login:
+        try:
+            toggle_start_at_login(True, cfg=cfg)
+        except Exception:
+            pass
+
+    if not manage.is_healthy(port):
+        manage.start_service(cfg=cfg, port=port, open_browser=False)
+
+    token = manage.read_token(state_dir) or ""
+    if token and manage.is_healthy(port):
+        try:
+            api_request(port, token, "/v1/preset", {"preset": selected_preset})
+        except Exception:
+            pass
+
+    return {
+        "project_id": project_id,
+        "root": str(resolved),
+        "hooks": hook_results,
+        "preset": selected_preset,
+        "state_dir": str(state_dir),
+    }
 
 
 def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None) -> int:
@@ -119,18 +228,13 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         from tkinter import filedialog, messagebox
     except Exception:
         print("Desktop GUI (tkinter) is not available in this environment; launching Guardian in browser mode.")
-        if cfg.exists():
-            return manage.start_service(cfg=cfg, port=port, open_browser=True)
-        print("Run `bash setup/setup-claude.sh` (or another script in setup/) to choose your first project folder.")
-        return 1
+        return manage.start_service(cfg=cfg, port=port, open_browser=True)
 
     try:
         root = tk.Tk()
     except Exception:
         print("No graphical display detected; starting Guardian in background mode.")
-        if cfg.exists():
-            return manage.start_service(cfg=cfg, port=port, open_browser=False)
-        return 1
+        return manage.start_service(cfg=cfg, port=port, open_browser=False)
 
     BG = "#070b14"
     CARD = "#111a2e"
@@ -145,19 +249,239 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
 
     root.title("Personal AI Guardian")
     root.configure(bg=BG)
-    root.geometry("560x640")
-    root.minsize(500, 540)
+    root.geometry("580x660")
+    root.minsize(520, 560)
 
-    # Auto-create default ~/guardian-workspace on first run so Guardian starts immediately
-    # without blocking on a folder picker (users can add real repos anytime via + Protect Folder).
+    def open_setup_wizard(*, first_run: bool = False) -> bool:
+        """Guided setup dialog: choose folder, hooks, protection preset, trusted domains & options."""
+        from .health_check import detect_installed_agents
+
+        detected = detect_installed_agents()
+        default_ws = str(setup_agent.installer.default_workspace_path())
+        completed = {"ok": False, "open_browser": False}
+
+        win = tk.Toplevel(root)
+        win.title("Personal AI Guardian — Setup Wizard" if first_run else "Protect Folder & Options")
+        win.configure(bg=BG)
+        win.geometry("540x560")
+        win.resizable(False, False)
+
+        tk.Label(win, text="GUIDED WORKSPACE & GUARDRAIL SETUP", bg=BG, fg=CYAN, font=("Sans", 8, "bold")).pack(anchor="w", padx=18, pady=(14, 2))
+        tk.Label(
+            win,
+            text="Configure your protected folder, agent hooks, and safety preset.",
+            bg=BG,
+            fg=MUTED,
+            font=("Sans", 9),
+        ).pack(anchor="w", padx=18, pady=(0, 10))
+
+        # 1. Workspace Folder
+        f_box = tk.Frame(win, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
+        f_box.pack(fill="x", padx=18, pady=(0, 10))
+        tk.Label(f_box, text="1. Work Folder to Protect (default workspace ready)", bg=CARD, fg=TEXT, font=("Sans", 9, "bold")).pack(anchor="w")
+        folder_var = tk.StringVar(value=default_ws)
+        f_row = tk.Frame(f_box, bg=CARD)
+        f_row.pack(fill="x", pady=(6, 0))
+        tk.Entry(
+            f_row,
+            textvariable=folder_var,
+            bg=INPUT,
+            fg=TEXT,
+            insertbackground=TEXT,
+            relief="flat",
+            font=("Monospace", 9),
+        ).pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
+
+        def browse_folder():
+            picked = filedialog.askdirectory(
+                parent=win,
+                title="Choose a project folder to protect",
+                initialdir=folder_var.get() if Path(folder_var.get()).exists() else str(Path.home()),
+                mustexist=True,
+            )
+            if picked:
+                folder_var.set(str(picked))
+
+        tk.Button(
+            f_row,
+            text="Browse…",
+            command=browse_folder,
+            bg="#1e293b",
+            fg=TEXT,
+            relief="flat",
+            padx=10,
+            pady=4,
+            font=("Sans", 9, "bold"),
+            cursor="hand2",
+        ).pack(side="right")
+
+        # 2. Agent Hooks
+        h_box = tk.Frame(win, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
+        h_box.pack(fill="x", padx=18, pady=(0, 10))
+        tk.Label(h_box, text="2. Agent Hooks to Install in This Folder", bg=CARD, fg=TEXT, font=("Sans", 9, "bold")).pack(anchor="w", pady=(0, 4))
+        hook_vars: dict[str, tk.BooleanVar] = {}
+        any_detected = any(detected.get(s, {}).get("installed") for s in ("codex", "claude-code", "opencode"))
+        for slug, label, note in (
+            ("codex", "Codex CLI", "writes .codex/hooks.json (run /hooks once in Codex)"),
+            ("claude-code", "Claude Code", "writes .claude/settings.json"),
+            ("opencode", "OpenCode", "adds plugin to opencode.json"),
+        ):
+            is_found = bool(detected.get(slug, {}).get("installed"))
+            default_checked = is_found if any_detected else (slug in {"codex", "claude-code"})
+            v = tk.BooleanVar(value=default_checked)
+            hook_vars[slug] = v
+            tag = " [detected]" if is_found else ""
+            tk.Checkbutton(
+                h_box,
+                text=f"{label}{tag} — {note}",
+                variable=v,
+                bg=CARD,
+                fg=TEXT,
+                selectcolor=INPUT,
+                activebackground=CARD,
+                activeforeground=TEXT,
+                font=("Sans", 8),
+            ).pack(anchor="w", pady=1)
+
+        # 3. Protection Preset
+        p_box = tk.Frame(win, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
+        p_box.pack(fill="x", padx=18, pady=(0, 10))
+        tk.Label(p_box, text="3. Protection Preset", bg=CARD, fg=TEXT, font=("Sans", 9, "bold")).pack(anchor="w", pady=(0, 4))
+        preset_var = tk.StringVar(value="balanced")
+        for key, desc in (
+            ("everyday", "Everyday Dev — fewer popups for edits & tests; still warns/stops on risk"),
+            ("balanced", "Balanced (Recommended) — allows safe reads; asks before edits & scripts"),
+            ("strict", "Strict — maximum review for edits, scripts, mkdir & external reads"),
+        ):
+            tk.Radiobutton(
+                p_box,
+                text=desc,
+                variable=preset_var,
+                value=key,
+                bg=CARD,
+                fg=TEXT,
+                selectcolor=INPUT,
+                activebackground=CARD,
+                activeforeground=TEXT,
+                font=("Sans", 8),
+            ).pack(anchor="w", pady=1)
+
+        # 4. Extra Options
+        o_box = tk.Frame(win, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
+        o_box.pack(fill="x", padx=18, pady=(0, 12))
+        tk.Label(o_box, text="4. Additional Options", bg=CARD, fg=TEXT, font=("Sans", 9, "bold")).pack(anchor="w")
+        tk.Label(o_box, text="Trusted HTTPS domains (optional, comma-separated, e.g. docs.python.org):", bg=CARD, fg=MUTED, font=("Sans", 8)).pack(anchor="w", pady=(4, 2))
+        domains_var = tk.StringVar(value="")
+        tk.Entry(
+            o_box,
+            textvariable=domains_var,
+            bg=INPUT,
+            fg=TEXT,
+            insertbackground=TEXT,
+            relief="flat",
+            font=("Monospace", 9),
+        ).pack(fill="x", ipady=4, pady=(0, 6))
+
+        login_var = tk.BooleanVar(value=_autostart_entry_path().exists())
+        tk.Checkbutton(
+            o_box,
+            text="Start Guardian automatically at login",
+            variable=login_var,
+            bg=CARD,
+            fg=TEXT,
+            selectcolor=INPUT,
+            activebackground=CARD,
+            activeforeground=TEXT,
+            font=("Sans", 8),
+        ).pack(anchor="w")
+        open_web_var = tk.BooleanVar(value=first_run)
+        tk.Checkbutton(
+            o_box,
+            text="Open full Web Console in browser after saving",
+            variable=open_web_var,
+            bg=CARD,
+            fg=TEXT,
+            selectcolor=INPUT,
+            activebackground=CARD,
+            activeforeground=TEXT,
+            font=("Sans", 8),
+        ).pack(anchor="w")
+
+        btn_row = tk.Frame(win, bg=BG)
+        btn_row.pack(fill="x", padx=18, pady=(0, 14))
+
+        def on_submit():
+            selected_hooks = [slug for slug, var in hook_vars.items() if var.get()]
+            domains = [d.strip() for d in domains_var.get().split(",") if d.strip()]
+            try:
+                res = apply_setup_choices(
+                    cfg=cfg,
+                    folder=folder_var.get(),
+                    hooks=selected_hooks,
+                    preset=preset_var.get(),
+                    trusted_domains=domains,
+                    start_at_login=login_var.get(),
+                    port=port,
+                )
+            except Exception as exc:
+                messagebox.showerror("Setup Error", str(exc), parent=win)
+                return
+            completed["ok"] = True
+            completed["open_browser"] = bool(open_web_var.get())
+            hook_summary = "\n".join(f"• {k}: {v}" for k, v in (res.get("hooks") or {}).items()) or "• No hooks selected"
+            messagebox.showinfo(
+                "Guardian Ready",
+                f"Protected folder: {res['root']}\nPreset: {res['preset']}\n\nHooks:\n{hook_summary}",
+                parent=win,
+            )
+            win.destroy()
+
+        def on_cancel():
+            win.destroy()
+
+        tk.Button(
+            btn_row,
+            text="Start Protecting" if first_run else "Save & Protect Folder",
+            command=on_submit,
+            bg="#0284c7",
+            fg=TEXT,
+            activebackground="#0369a1",
+            activeforeground=TEXT,
+            relief="flat",
+            padx=16,
+            pady=7,
+            font=("Sans", 10, "bold"),
+            cursor="hand2",
+        ).pack(side="left")
+
+        tk.Button(
+            btn_row,
+            text="Cancel",
+            command=on_cancel,
+            bg=CARD,
+            fg=MUTED,
+            relief="flat",
+            padx=14,
+            pady=7,
+            font=("Sans", 9),
+            cursor="hand2",
+        ).pack(side="right")
+
+        win.protocol("WM_DELETE_WINDOW", on_cancel)
+        win.grab_set()
+        root.wait_window(win)
+        if completed["ok"] and completed["open_browser"]:
+            manage.open_dashboard(port, state_dir=manage.state_dir_for(cfg))
+        return completed["ok"]
+
+    # First-run guided setup dialog (pre-filled with ~/guardian-workspace, hooks, preset & options).
     if not cfg.exists():
-        try:
-            manage.ensure_default_config(cfg)
-            setup_agent.ensure_runtime(cfg)
-        except Exception as exc:
-            messagebox.showerror("Setup Error", str(exc))
+        root.withdraw()
+        ok = open_setup_wizard(first_run=True)
+        if not ok or not cfg.exists():
             root.destroy()
-            return 1
+            return 0
+        root.deiconify()
 
     state_dir = manage.state_dir_for(cfg)
     if not manage.is_healthy(port):
@@ -411,54 +735,8 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         manage.open_dashboard(port, state_dir=state_dir)
 
     def add_folder_dialog():
-        folder = filedialog.askdirectory(title="Select a project folder to protect", mustexist=True)
-        if not folder:
-            return
-        folder = str(folder)
-        win = tk.Toplevel(root)
-        win.title("Connect Agents to Folder")
-        win.configure(bg=BG)
-        win.geometry("420x230")
-        tk.Label(win, text="Folder to protect:", bg=BG, fg=MUTED, font=("Sans", 9, "bold")).pack(anchor="w", padx=16, pady=(14, 2))
-        tk.Label(win, text=folder, bg=BG, fg=CYAN, font=("Monospace", 9), wraplength=380, justify="left").pack(anchor="w", padx=16)
-        tk.Label(win, text="Auto-install hooks into this folder:", bg=BG, fg=TEXT, font=("Sans", 9, "bold")).pack(anchor="w", padx=16, pady=(12, 4))
-        vars_map = {}
-        for slug, label in (("claude-code", "Claude Code"), ("codex", "Codex CLI"), ("opencode", "OpenCode")):
-            v = tk.BooleanVar(value=True)
-            vars_map[slug] = v
-            tk.Checkbutton(
-                win,
-                text=label,
-                variable=v,
-                bg=BG,
-                fg=TEXT,
-                selectcolor=INPUT,
-                activebackground=BG,
-                activeforeground=TEXT,
-            ).pack(anchor="w", padx=20)
-
-        def submit():
-            hooks = [slug for slug, v in vars_map.items() if v.get()]
-            try:
-                res = api_request(port, get_token(), "/v1/config/projects", {"root": folder, "install_hooks": hooks})
-                win.destroy()
-                hook_info = ", ".join(f"{k}: {v}" for k, v in (res.get("hooks") or {}).items()) or "none"
-                messagebox.showinfo("Folder Protected", f"Added '{res['project_id']}'.\nHooks: {hook_info}")
-                refresh_once()
-            except Exception as exc:
-                messagebox.showerror("Error", str(exc))
-
-        tk.Button(
-            win,
-            text="Protect Folder",
-            command=submit,
-            bg="#0284c7",
-            fg=TEXT,
-            relief="flat",
-            padx=14,
-            pady=6,
-            font=("Sans", 10, "bold"),
-        ).pack(pady=12)
+        if open_setup_wizard(first_run=False):
+            refresh_once()
 
     def toggle_service():
         if manage.is_healthy(port):
@@ -501,7 +779,7 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
 
     def on_autostart_toggle():
         try:
-            enabled = toggle_start_at_login(autostart_var.get())
+            enabled = toggle_start_at_login(autostart_var.get(), cfg=cfg)
             autostart_var.set(enabled)
         except Exception as exc:
             messagebox.showerror("Autostart", str(exc))
