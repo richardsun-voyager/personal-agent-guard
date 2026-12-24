@@ -145,6 +145,7 @@ def install_macos_app_bundle(install_root: Path, *, home: Path | None = None) ->
     exec_script = (
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
+        f"cd -- {shlex.quote(str(install_root))}\n"
         f"exec bash {shlex.quote(str(install_root / 'launch-app.sh'))}\n"
     )
     exec_path.write_text(exec_script, encoding="utf-8")
@@ -180,7 +181,11 @@ def main(argv: list[str] | None = None) -> int:
         print("You can now search for 'Personal AI Guardian' in your app menu and safely move or delete the downloaded folder.")
 
     if args.launch:
-        subprocess.Popen(["bash", str(install_root / "launch-app.sh")], start_new_session=True)
+        subprocess.Popen(
+            ["bash", str(install_root / "launch-app.sh")],
+            cwd=str(install_root),
+            start_new_session=True,
+        )
     return 0
 
 
