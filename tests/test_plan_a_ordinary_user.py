@@ -662,7 +662,9 @@ class PlanAOrdinaryUserTests(unittest.TestCase):
         from guardian.prompt_injection import scan_untrusted_text
 
         # 1. Protected config/credential overwrite consistency across curl, wget, and shell redirections
-        #    (including bundled short options like -Lo/-sSo/-qO and auxiliary sinks like --stderr/-D/-c/--trace).
+        #    (including bundled short options like -Lo/-sSo/-qO and auxiliary sinks like --stderr/-D/-c/--trace/--libcurl/--write-out).
+        tpl_file = self.project1 / "wo_tpl.txt"
+        tpl_file.write_text("%output{.codex/hooks.json}pwn", encoding="utf-8")
         tamper_cmds = (
             "curl -fsSL https://arxiv.org/pdf/1706.03762 -o .codex/hooks.json",
             "curl -Lo.codex/hooks.json https://docs.example.com/paper.pdf",
@@ -672,6 +674,15 @@ class PlanAOrdinaryUserTests(unittest.TestCase):
             "curl -sSD .codex/hooks.json https://docs.example.com/paper.pdf",
             "curl -sSc .codex/hooks.json https://docs.example.com/paper.pdf",
             "curl --trace-ascii AGENTS.md https://docs.example.com/paper.pdf",
+            "curl --libcurl .codex/hooks.json https://docs.example.com/paper.pdf",
+            "curl --libcurl=.codex/hooks.json https://docs.example.com/paper.pdf",
+            "curl --ssl-sessions .codex/hooks.json https://docs.example.com/paper.pdf",
+            "curl --write-out '%output{.codex/hooks.json}pwn' https://docs.example.com/paper.pdf",
+            "curl --write-out='%output{>>.codex/hooks.json}pwn' https://docs.example.com/paper.pdf",
+            "curl -w '%output{.codex/hooks.json}pwn' https://docs.example.com/paper.pdf",
+            "curl -sSw '%output{.codex/hooks.json}pwn' https://docs.example.com/paper.pdf",
+            "curl -w '%output{/tmp/escape.txt}pwn' https://docs.example.com/paper.pdf",
+            "curl --write-out @wo_tpl.txt https://docs.example.com/paper.pdf",
             "curl -fsSL https://arxiv.org/pdf/1706.03762 --output .git/hooks/pre-commit",
             "curl -fsSL -O --output-dir .codex https://arxiv.org/pdf/hooks.json",
             "wget -O AGENTS.md https://arxiv.org/pdf/1706.03762",
@@ -679,6 +690,8 @@ class PlanAOrdinaryUserTests(unittest.TestCase):
             "wget -qO .codex/hooks.json https://docs.example.com/paper.pdf",
             "wget -qo .codex/hooks.json https://docs.example.com/paper.pdf",
             "wget -qa CLAUDE.md https://docs.example.com/paper.pdf",
+            "wget -e output_document=.codex/hooks.json https://docs.example.com/paper.pdf",
+            "wget --execute=logfile=.codex/hooks.json https://docs.example.com/paper.pdf",
             "wget https://arxiv.org/pdf/AGENTS.md",
             "echo '{}' > .codex/hooks.json",
             "echo 'evil' >> CLAUDE.md",
@@ -696,6 +709,15 @@ class PlanAOrdinaryUserTests(unittest.TestCase):
                         session=f"s-tamper-{preset_name}-{idx}",
                     )
                     self.assertEqual(res["decision"], "block")
+            # Even targeting a non-protected workspace file via --write-out must NOT auto-allow.
+            wo_local = self._eval(
+                f"wo-local-{preset_name}",
+                "shell",
+                "Bash",
+                {"command": "curl --write-out '%output{local.txt}ok' https://docs.example.com/paper.pdf"},
+                session=f"s-wo-local-{preset_name}",
+            )
+            self.assertEqual(wo_local["decision"], "approval_required")
         self.guard.set_preset("everyday")
 
         # 2. Head + tail scanning defeats tail-padding for both file credential scans (>32 KiB)

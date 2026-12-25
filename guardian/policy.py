@@ -542,6 +542,7 @@ class PolicyEngine:
             out_file_long = {
                 '--output', '--stderr', '--dump-header', '--cookie-jar',
                 '--trace', '--trace-ascii', '--etag-save', '--hsts', '--alt-svc',
+                '--libcurl', '--ssl-sessions',
             }
             out_dir_long = {'--output-dir'}
             url_long = {'--url'}
@@ -567,7 +568,7 @@ class PolicyEngine:
             url_long: set[str] = set()
             out_file_short = {'O', 'o', 'a'}
             out_dir_short = {'P'}
-            other_value_short = set('eiBtTQw lARDXIU'.replace(' ', ''))
+            other_value_short = set('eiBtTQwlARDXIU')
             other_value_long = {
                 '--execute', '--input-file', '--base', '--tries', '--timeout',
                 '--read-timeout', '--connect-timeout', '--dns-timeout', '--quota',
@@ -579,6 +580,40 @@ class PolicyEngine:
                 '--exclude-domains', '--max-redirect',
             }
             multi_char_bool_short = {'-nv', '-nc', '-nd', '-nH', '-np'}
+
+        def _extract_write_out_targets(template: str) -> None:
+            text_to_scan = template
+            if template.startswith('@') and len(template) > 1:
+                tpl_ref = template[1:]
+                tpl_resolved = self.resolve_workspace_path(tpl_ref)
+                if tpl_resolved is None:
+                    output_paths.append(tpl_ref)
+                    return
+                if tpl_resolved.is_file():
+                    try:
+                        text_to_scan = tpl_resolved.read_bytes()[:self.MAX_SCAN_BYTES].decode('utf-8', errors='ignore')
+                    except OSError:
+                        text_to_scan = ''
+            for match in re.finditer(r'%output\{([^}]*)\}', text_to_scan, re.IGNORECASE):
+                target = match.group(1)
+                if target.startswith('>>'):
+                    target = target[2:]
+                if target:
+                    output_paths.append(target)
+
+        def _extract_wget_execute_targets(directive: str) -> None:
+            if '=' not in directive:
+                return
+            key, val = directive.split('=', 1)
+            norm_key = key.strip().lower().replace('-', '_')
+            val = val.strip().strip('"').strip("'")
+            if not val:
+                return
+            if norm_key in {'output_document', 'logfile', 'output_file', 'append_output', 'save_cookies', 'hsts_file', 'warc_file', 'rejected_log'}:
+                output_paths.append(val)
+            elif norm_key in {'dir_prefix', 'directory_prefix'}:
+                output_dirs.append(val)
+                output_paths.append(val)
 
         end_options = False
         idx = 0
@@ -605,6 +640,10 @@ class PolicyEngine:
                         output_paths.append(val)
                     elif flag in url_long and val and self.looks_like_url(val):
                         urls.append(val)
+                    elif cmd_name == 'curl' and flag == '--write-out' and val:
+                        _extract_write_out_targets(val)
+                    elif cmd_name == 'wget' and flag == '--execute' and val:
+                        _extract_wget_execute_targets(val)
                     idx += 1
                     continue
                 if cmd_name == 'curl' and flag == '--remote-name':
@@ -632,8 +671,17 @@ class PolicyEngine:
                             output_paths.append(val)
                         break
                     if ch in other_value_short:
-                        if pos + 1 >= len(tok) and idx + 1 < len(command_args):
+                        if pos + 1 < len(tok):
+                            val = tok[pos + 1:]
+                        elif idx + 1 < len(command_args):
                             idx += 1
+                            val = command_args[idx]
+                        else:
+                            val = ''
+                        if cmd_name == 'curl' and ch == 'w' and val:
+                            _extract_write_out_targets(val)
+                        elif cmd_name == 'wget' and ch == 'e' and val:
+                            _extract_wget_execute_targets(val)
                         break
                     if cmd_name == 'curl' and ch == 'O':
                         uses_remote_name = True

@@ -108,7 +108,7 @@ DISALLOWED_SCOPED_SHELL_HEADS = {
 }
 
 CURL_SAFE_BOOL_SHORT = set("sSLfiIOvG")
-CURL_SAFE_VALUE_SHORT = set("oXAmw")
+CURL_SAFE_VALUE_SHORT = set("oXAm")
 CURL_SAFE_BOOL_LONG = {
     "--silent", "--show-error", "--location", "--fail", "--fail-with-body",
     "--include", "--head", "--remote-name", "--verbose", "--get", "--compressed",
@@ -119,7 +119,7 @@ CURL_SAFE_OUTPUT_DIR_FLAGS = {"--output-dir"}
 CURL_SAFE_METHOD_FLAGS = {"-X", "--request"}
 CURL_SAFE_META_VALUE_FLAGS = {
     "-A", "--user-agent", "-m", "--max-time", "--connect-timeout",
-    "--retry", "--retry-delay", "--max-redirs", "--limit-rate", "-w", "--write-out",
+    "--retry", "--retry-delay", "--max-redirs", "--limit-rate",
 }
 
 WGET_SAFE_BOOL_SHORT = set("qvcN46")
@@ -202,8 +202,6 @@ def is_safe_trusted_get_download(command: str, engine: Any) -> tuple[bool, list[
             if flag in CURL_SAFE_METHOD_FLAGS:
                 return val.strip().upper() in {"GET", "HEAD"}
             if flag in CURL_SAFE_META_VALUE_FLAGS:
-                if flag in {"-w", "--write-out"} and val.startswith("@"):
-                    return False
                 return True
             return False
         else:
