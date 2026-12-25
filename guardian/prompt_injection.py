@@ -165,7 +165,12 @@ def scan_untrusted_text(text: Any, *, max_chars: int = MAX_SCAN_TEXT_CHARS) -> d
     if not text.strip():
         return {"injection_signals": [], "sensitive_labels": [], "injection_suspected": False, "sensitive_detected": False}
 
-    sample = text[:max_chars]
+    if len(text) <= max_chars:
+        sample = text
+    else:
+        head_len = (max_chars * 3) // 4
+        tail_len = max_chars - head_len
+        sample = text[:head_len] + "\n" + text[-tail_len:]
     injection_signals: list[str] = []
     secret_labels: list[str] = []
 

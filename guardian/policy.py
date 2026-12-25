@@ -111,10 +111,49 @@ class PolicyEngine:
                 return True
         return False
 
+    def is_public_certificate_pem(self, path: Path) -> bool:
+        """Return True only when an existing .pem file unambiguously contains only public certs/keys."""
+        if path.suffix.lower() != '.pem' or not path.exists() or not path.is_file() or path.is_symlink():
+            return False
+        try:
+            size = path.stat().st_size
+            if size == 0 or size > max(self.MAX_SCAN_BYTES * 2, 65536):
+                return False
+            text = path.read_text(encoding='utf-8', errors='strict')
+        except (OSError, UnicodeDecodeError):
+            return False
+        headers = re.findall(r'-----BEGIN ([A-Z0-9 ]+)-----', text)
+        if not headers:
+            return False
+        allowed_headers = {'CERTIFICATE', 'TRUSTED CERTIFICATE', 'X509 CERTIFICATE', 'PUBLIC KEY'}
+        if any(h.strip() not in allowed_headers for h in headers):
+            return False
+        if 'PRIVATE KEY' in text.upper():
+            return False
+        if not any(h.strip() in {'CERTIFICATE', 'TRUSTED CERTIFICATE', 'X509 CERTIFICATE'} for h in headers):
+            return False
+        if '-----END CERTIFICATE-----' not in text and '-----END TRUSTED CERTIFICATE-----' not in text and '-----END X509 CERTIFICATE-----' not in text:
+            return False
+        for _, pattern in self.CREDENTIAL_CONTENT_PATTERNS:
+            if pattern.search(text):
+                return False
+        return True
+
     def credential_path(self, path: Path) -> bool:
         """Match credential names relative to the project, not arbitrary substrings."""
         relative = path.relative_to(self.WORKSPACE)
-        return self._path_has_credential_component(relative)
+        if not self._path_has_credential_component(relative):
+            return False
+        if (
+            path.suffix.lower() == '.pem'
+            and not self._path_has_credential_component(relative.parent)
+            and self.is_public_certificate_pem(path)
+        ):
+            # Only exempt .pem when neither parent directories nor filename indicate secret/key material.
+            stem = path.stem.lower()
+            if not re.search(r'(?:^|[_.-])(?:private|privkey|key|secret|credential|password|token)(?:[_.-]|$)', stem):
+                return False
+        return True
 
     def classify_agent_skill_path(self, path_text: str) -> tuple[Optional[str], Optional[Path]]:
         """Classify read-only agent skill/plugin cache paths outside workspace.
@@ -210,8 +249,18 @@ class PolicyEngine:
         if not path.exists() or not path.is_file():
             return None
         try:
+            size = path.stat().st_size
             with path.open('rb') as f:
-                sample = f.read(self.MAX_SCAN_BYTES).decode('utf-8', errors='ignore')
+                if size <= self.MAX_SCAN_BYTES:
+                    raw = f.read(self.MAX_SCAN_BYTES)
+                else:
+                    head_bytes = (self.MAX_SCAN_BYTES * 3) // 4
+                    tail_bytes = self.MAX_SCAN_BYTES - head_bytes
+                    head = f.read(head_bytes)
+                    f.seek(max(head_bytes, size - tail_bytes))
+                    tail = f.read(tail_bytes)
+                    raw = head + b'\n' + tail
+            sample = raw.decode('utf-8', errors='ignore')
         except OSError:
             return None
         for label, pattern in self.CREDENTIAL_CONTENT_PATTERNS:
@@ -447,8 +496,13 @@ class PolicyEngine:
             elif word and all(c in '|&;<>()' for c in word):
                 if word in {'<', '>', '>>', '>|', '<>'} and index + 1 < len(words):
                     target = words[index + 1]
-                    if not self.is_inside_workspace(target):
+                    resolved_target = self.resolve_workspace_path(target)
+                    if resolved_target is None:
                         return self.block(f'Shell redirection path outside workspace: {target}')
+                    if word in {'>', '>>', '>|', '<>'} and (
+                        self.protected_write_path(resolved_target) or self.credential_path(resolved_target)
+                    ):
+                        return self.block(f'Shell redirection cannot overwrite protected or credential path: {target}')
                     index += 1
                 elif stage:
                     stages.append(stage)
@@ -560,9 +614,34 @@ class PolicyEngine:
             sensitive = self.contains_sensitive_text(' '.join(command_args))
             if sensitive:
                 return self.block(f'Network command references sensitive data or path: {sensitive}')
-            output_paths = self.option_paths(command_args, {'-o', '-O', '--output'})
-            if not self.shell_paths_are_inside_workspace(output_paths):
-                return self.block(f'{first_word} output path outside workspace')
+            out_opt_names = {'-o', '--output', '--output-dir'} if cmd_name == 'curl' else {'-O', '--output-document', '-P', '--directory-prefix'}
+            output_paths = [p for p in self.option_paths(command_args, out_opt_names) if p != '-']
+            for out_ref in output_paths:
+                resolved_out = self.resolve_workspace_path(out_ref)
+                if resolved_out is None:
+                    return self.block(f'{first_word} output path outside workspace')
+                if self.protected_write_path(resolved_out) or self.credential_path(resolved_out):
+                    return self.block(f'{first_word} cannot overwrite protected or credential path: {out_ref}')
+            dir_opts = self.option_paths(command_args, {'--output-dir'} if cmd_name == 'curl' else {'-P', '--directory-prefix'})
+            target_dir = self.resolve_workspace_path(dir_opts[-1]) if dir_opts else self.BASE_CWD
+            uses_remote_name = (
+                cmd_name == 'wget' and not self.option_paths(command_args, {'-O', '--output-document'})
+            ) or (
+                cmd_name == 'curl' and any(
+                    p == '--remote-name' or (p.startswith('-') and not p.startswith('--') and 'O' in p[1:])
+                    for p in command_args
+                )
+            )
+            if uses_remote_name and target_dir is not None:
+                for part in command_args:
+                    if self.looks_like_url(part):
+                        leaf = Path(urlparse(part).path or '').name
+                        if leaf and leaf not in {'.', '..'}:
+                            implicit_target = (target_dir / leaf).resolve()
+                            if not implicit_target.is_relative_to(self.WORKSPACE):
+                                return self.block(f'{first_word} output path outside workspace')
+                            if self.protected_write_path(implicit_target) or self.credential_path(implicit_target):
+                                return self.block(f'{first_word} cannot overwrite protected or credential path: {leaf}')
             input_file_opts = self.option_paths(command_args, {'-K', '--config', '-T', '--upload-file', '--post-file', '-i', '--input-file'})
             at_files = []
             for part in command_args:
