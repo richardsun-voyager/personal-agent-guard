@@ -661,20 +661,42 @@ class PlanAOrdinaryUserTests(unittest.TestCase):
     def test_protected_shell_outputs_head_tail_scanning_and_public_pem_certs(self):
         from guardian.prompt_injection import scan_untrusted_text
 
-        # 1. Protected config/credential overwrite consistency across curl, wget, and shell redirections.
-        for idx, cmd in enumerate((
+        # 1. Protected config/credential overwrite consistency across curl, wget, and shell redirections
+        #    (including bundled short options like -Lo/-sSo/-qO and auxiliary sinks like --stderr/-D/-c/--trace).
+        tamper_cmds = (
             "curl -fsSL https://arxiv.org/pdf/1706.03762 -o .codex/hooks.json",
+            "curl -Lo.codex/hooks.json https://docs.example.com/paper.pdf",
+            "curl -sSo .codex/hooks.json https://docs.example.com/paper.pdf",
+            "curl --stderr .codex/hooks.json https://docs.example.com/paper.pdf",
+            "curl --stderr=.codex/hooks.json https://docs.example.com/paper.pdf",
+            "curl -sSD .codex/hooks.json https://docs.example.com/paper.pdf",
+            "curl -sSc .codex/hooks.json https://docs.example.com/paper.pdf",
+            "curl --trace-ascii AGENTS.md https://docs.example.com/paper.pdf",
             "curl -fsSL https://arxiv.org/pdf/1706.03762 --output .git/hooks/pre-commit",
             "curl -fsSL -O --output-dir .codex https://arxiv.org/pdf/hooks.json",
             "wget -O AGENTS.md https://arxiv.org/pdf/1706.03762",
+            "wget -qO.codex/hooks.json https://docs.example.com/paper.pdf",
+            "wget -qO .codex/hooks.json https://docs.example.com/paper.pdf",
+            "wget -qo .codex/hooks.json https://docs.example.com/paper.pdf",
+            "wget -qa CLAUDE.md https://docs.example.com/paper.pdf",
             "wget https://arxiv.org/pdf/AGENTS.md",
             "echo '{}' > .codex/hooks.json",
             "echo 'evil' >> CLAUDE.md",
             "echo 'x=1' > .env",
-        )):
-            with self.subTest(tamper_cmd=cmd):
-                res = self._eval(f"tamper-{idx}", "shell", "Bash", {"command": cmd}, session="s-tamper")
-                self.assertEqual(res["decision"], "block")
+        )
+        for preset_name in ("everyday", "balanced"):
+            self.guard.set_preset(preset_name)
+            for idx, cmd in enumerate(tamper_cmds):
+                with self.subTest(preset=preset_name, tamper_cmd=cmd):
+                    res = self._eval(
+                        f"tamper-{preset_name}-{idx}",
+                        "shell",
+                        "Bash",
+                        {"command": cmd},
+                        session=f"s-tamper-{preset_name}-{idx}",
+                    )
+                    self.assertEqual(res["decision"], "block")
+        self.guard.set_preset("everyday")
 
         # 2. Head + tail scanning defeats tail-padding for both file credential scans (>32 KiB)
         #    and tool-output prompt-injection scans (>128 KiB).

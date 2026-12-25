@@ -524,6 +524,155 @@ class PolicyEngine:
                 return max(matching, key=lambda d: {'low': 0, 'medium': 1, 'high': 2}.get(d.get('risk', 'low'), 0))
         return decisions[0] if len(decisions) == 1 else self.allow('Every command in the shell chain passed policy')
 
+    def extract_network_output_targets(
+        self, cmd_name: str, command_args: list[str]
+    ) -> tuple[list[str], list[str], bool, list[str]]:
+        """Extract (output_paths, output_dirs, uses_remote_name, urls) for curl/wget.
+
+        Parses long flags (`--flag val` and `--flag=val`), bundled short flags (`-Lofile`,
+        `-sSo file`, `-qO file`), and auxiliary file-writing sinks (`--stderr`, `-D`, `-c`,
+        `--trace`, `--trace-ascii`, `--output-file`, `--append-output`, `--save-cookies`, etc.).
+        """
+        output_paths: list[str] = []
+        output_dirs: list[str] = []
+        urls: list[str] = []
+        uses_remote_name = False
+
+        if cmd_name == 'curl':
+            out_file_long = {
+                '--output', '--stderr', '--dump-header', '--cookie-jar',
+                '--trace', '--trace-ascii', '--etag-save', '--hsts', '--alt-svc',
+            }
+            out_dir_long = {'--output-dir'}
+            url_long = {'--url'}
+            out_file_short = {'o', 'D', 'c'}
+            out_dir_short: set[str] = set()
+            other_value_short = set('AbdeEFHKmQrtTuUwxXYyz')
+            other_value_long = {
+                '--request', '--header', '--data', '--data-raw', '--data-binary',
+                '--data-urlencode', '--data-ascii', '--json', '--form', '--form-string',
+                '--upload-file', '--config', '--user', '--user-agent', '--cookie',
+                '--proxy', '--proxy-user', '--referer', '--resolve', '--connect-to',
+                '--max-time', '--connect-timeout', '--retry', '--retry-delay',
+                '--max-redirs', '--limit-rate', '--write-out', '--interface', '--range',
+                '--cacert', '--capath', '--cert', '--key', '--netrc-file', '--unix-socket',
+            }
+            multi_char_bool_short: set[str] = set()
+        else:
+            out_file_long = {
+                '--output-document', '--output-file', '--append-output',
+                '--save-cookies', '--hsts-file', '--warc-file', '--rejected-log',
+            }
+            out_dir_long = {'--directory-prefix'}
+            url_long: set[str] = set()
+            out_file_short = {'O', 'o', 'a'}
+            out_dir_short = {'P'}
+            other_value_short = set('eiBtTQw lARDXIU'.replace(' ', ''))
+            other_value_long = {
+                '--execute', '--input-file', '--base', '--tries', '--timeout',
+                '--read-timeout', '--connect-timeout', '--dns-timeout', '--quota',
+                '--wait', '--waitretry', '--limit-rate', '--header', '--user-agent',
+                '--referer', '--post-data', '--post-file', '--method', '--body-data',
+                '--body-file', '--user', '--password', '--http-user', '--http-password',
+                '--load-cookies', '--certificate', '--private-key', '--ca-certificate',
+                '--ca-directory', '--level', '--accept', '--reject', '--domains',
+                '--exclude-domains', '--max-redirect',
+            }
+            multi_char_bool_short = {'-nv', '-nc', '-nd', '-nH', '-np'}
+
+        end_options = False
+        idx = 0
+        while idx < len(command_args):
+            tok = command_args[idx]
+            if not end_options and tok == '--':
+                end_options = True
+                idx += 1
+                continue
+            if not end_options and tok.startswith('--'):
+                flag, eq, inline = tok.partition('=')
+                if flag in out_file_long or flag in out_dir_long or flag in url_long or flag in other_value_long:
+                    if eq:
+                        val = inline
+                    elif idx + 1 < len(command_args):
+                        idx += 1
+                        val = command_args[idx]
+                    else:
+                        val = ''
+                    if flag in out_file_long and val:
+                        output_paths.append(val)
+                    elif flag in out_dir_long and val:
+                        output_dirs.append(val)
+                        output_paths.append(val)
+                    elif flag in url_long and val and self.looks_like_url(val):
+                        urls.append(val)
+                    idx += 1
+                    continue
+                if cmd_name == 'curl' and flag == '--remote-name':
+                    uses_remote_name = True
+                idx += 1
+                continue
+            if not end_options and tok.startswith('-') and tok != '-':
+                if tok in multi_char_bool_short:
+                    idx += 1
+                    continue
+                pos = 1
+                while pos < len(tok):
+                    ch = tok[pos]
+                    if ch in out_file_short or ch in out_dir_short:
+                        if pos + 1 < len(tok):
+                            val = tok[pos + 1:]
+                        elif idx + 1 < len(command_args):
+                            idx += 1
+                            val = command_args[idx]
+                        else:
+                            val = ''
+                        if val:
+                            if ch in out_dir_short:
+                                output_dirs.append(val)
+                            output_paths.append(val)
+                        break
+                    if ch in other_value_short:
+                        if pos + 1 >= len(tok) and idx + 1 < len(command_args):
+                            idx += 1
+                        break
+                    if cmd_name == 'curl' and ch == 'O':
+                        uses_remote_name = True
+                    pos += 1
+                idx += 1
+                continue
+            if self.looks_like_url(tok):
+                urls.append(tok)
+            idx += 1
+
+        if cmd_name == 'wget' and not any(
+            p in {'-O', '--output-document'} or p.startswith('--output-document=')
+            for p in command_args
+        ):
+            # Check if wget had explicit -O in bundled flags (already appended to output_paths? distinguish -O vs -o/-a)
+            has_explicit_doc = False
+            i2 = 0
+            while i2 < len(command_args):
+                t2 = command_args[i2]
+                if t2 == '--':
+                    break
+                if t2 in {'-O', '--output-document'} or t2.startswith('--output-document='):
+                    has_explicit_doc = True
+                    break
+                if t2.startswith('-') and not t2.startswith('--') and t2 not in multi_char_bool_short:
+                    for ch in t2[1:]:
+                        if ch == 'O':
+                            has_explicit_doc = True
+                            break
+                        if ch in out_file_short or ch in out_dir_short or ch in other_value_short:
+                            break
+                    if has_explicit_doc:
+                        break
+                i2 += 1
+            if not has_explicit_doc:
+                uses_remote_name = True
+
+        return output_paths, output_dirs, uses_remote_name, urls
+
     def evaluate_shell_stage(self, parts: list[str]) -> Dict[str, Any]:
         had_prefix = False
         while parts and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', parts[0]):
@@ -614,34 +763,26 @@ class PolicyEngine:
             sensitive = self.contains_sensitive_text(' '.join(command_args))
             if sensitive:
                 return self.block(f'Network command references sensitive data or path: {sensitive}')
-            out_opt_names = {'-o', '--output', '--output-dir'} if cmd_name == 'curl' else {'-O', '--output-document', '-P', '--directory-prefix'}
-            output_paths = [p for p in self.option_paths(command_args, out_opt_names) if p != '-']
+            raw_out_paths, dir_opts, uses_remote_name, parsed_urls = self.extract_network_output_targets(
+                cmd_name, command_args
+            )
+            output_paths = [p for p in raw_out_paths if p != '-']
             for out_ref in output_paths:
                 resolved_out = self.resolve_workspace_path(out_ref)
                 if resolved_out is None:
                     return self.block(f'{first_word} output path outside workspace')
                 if self.protected_write_path(resolved_out) or self.credential_path(resolved_out):
                     return self.block(f'{first_word} cannot overwrite protected or credential path: {out_ref}')
-            dir_opts = self.option_paths(command_args, {'--output-dir'} if cmd_name == 'curl' else {'-P', '--directory-prefix'})
             target_dir = self.resolve_workspace_path(dir_opts[-1]) if dir_opts else self.BASE_CWD
-            uses_remote_name = (
-                cmd_name == 'wget' and not self.option_paths(command_args, {'-O', '--output-document'})
-            ) or (
-                cmd_name == 'curl' and any(
-                    p == '--remote-name' or (p.startswith('-') and not p.startswith('--') and 'O' in p[1:])
-                    for p in command_args
-                )
-            )
             if uses_remote_name and target_dir is not None:
-                for part in command_args:
-                    if self.looks_like_url(part):
-                        leaf = Path(urlparse(part).path or '').name
-                        if leaf and leaf not in {'.', '..'}:
-                            implicit_target = (target_dir / leaf).resolve()
-                            if not implicit_target.is_relative_to(self.WORKSPACE):
-                                return self.block(f'{first_word} output path outside workspace')
-                            if self.protected_write_path(implicit_target) or self.credential_path(implicit_target):
-                                return self.block(f'{first_word} cannot overwrite protected or credential path: {leaf}')
+                for url_item in parsed_urls:
+                    leaf = Path(urlparse(url_item).path or '').name
+                    if leaf and leaf not in {'.', '..'}:
+                        implicit_target = (target_dir / leaf).resolve()
+                        if not implicit_target.is_relative_to(self.WORKSPACE):
+                            return self.block(f'{first_word} output path outside workspace')
+                        if self.protected_write_path(implicit_target) or self.credential_path(implicit_target):
+                            return self.block(f'{first_word} cannot overwrite protected or credential path: {leaf}')
             input_file_opts = self.option_paths(command_args, {'-K', '--config', '-T', '--upload-file', '--post-file', '-i', '--input-file'})
             at_files = []
             for part in command_args:
