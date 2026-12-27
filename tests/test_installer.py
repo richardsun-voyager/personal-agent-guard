@@ -35,8 +35,11 @@ class InstallerTests(unittest.TestCase):
     def test_generated_config_roundtrips_paths_and_client_grants(self):
         data = tomllib.loads(installer.configuration([self.project]))
         self.assertEqual(data["projects"]["project_1"]["root"], str(self.project))
+        self.assertEqual(installer.CLIENTS, ("claude-code", "codex", "opencode", "deepseek-harness"))
         for name in installer.CLIENTS:
             self.assertEqual(data["clients"][name]["projects"], ["project_1"])
+        self.assertNotIn("openclaw", data["clients"])
+        self.assertNotIn("hermes", data["clients"])
 
     def test_rerun_preserves_custom_policies_and_rejects_unconfigured_folder(self):
         config = self.base / "guardian.toml"

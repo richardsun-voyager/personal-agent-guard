@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Zero-dependency dark desktop companion app for Personal AI Guardian.
+"""Zero-dependency desktop companion app for Personal AI Guardian.
 
 Features for everyday users:
 - Automatically starts Guardian and runs first-time folder setup via a native folder picker.
 - Shows live status, 24-hour KPIs, and an instant Normal / Read-Only / Pause All mode bar.
 - Surfaces pending approvals inline with one-click Approve (resuming waiting hooks) or Reject.
-- Opens the full dark web console with a single-use unlock ticket (no token copy-pasting).
+- Opens the full web console with a single-use unlock ticket (no token copy-pasting).
 - Lets users add new protected folders + install agent hooks with their mouse.
 """
 
@@ -256,49 +256,86 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         print("No graphical display detected; starting Guardian in background mode.")
         return manage.start_service(cfg=cfg, port=port, open_browser=False)
 
-    BG = "#070b14"
-    CARD = "#111a2e"
-    INPUT = "#0a101e"
-    BORDER = "#24324a"
-    TEXT = "#e2e8f0"
-    MUTED = "#94a3b8"
-    CYAN = "#38bdf8"
-    TEAL = "#2dd4bf"
-    AMBER = "#fbbf24"
-    ROSE = "#fb7185"
+    BG = "#f8fafc"
+    CARD = "#ffffff"
+    INPUT = "#f1f5f9"
+    BORDER = "#cbd5e1"
+    TEXT = "#0f172a"
+    MUTED = "#475569"
+    CYAN = "#0369a1"
+    TEAL = "#0f766e"
+    AMBER = "#b45309"
+    ROSE = "#be123c"
+    BTN_BG = "#e2e8f0"
+    BTN_HOVER = "#cbd5e1"
+    BTN_ACTIVE = "#dbeafe"
+    IS_MAC = sys.platform == "darwin"
+    PRIMARY_FG = TEXT if IS_MAC else "#ffffff"
 
     root.title("Personal AI Guardian")
     root.configure(bg=BG)
-    root.geometry("580x660")
-    root.minsize(520, 560)
+    root.geometry("620x680")
+    root.minsize(540, 560)
 
     def open_setup_wizard(*, first_run: bool = False) -> bool:
         """Guided setup dialog: choose folder, hooks, protection preset, trusted domains & options."""
         from .health_check import detect_installed_agents
 
-        detected = detect_installed_agents()
+        detected = detect_installed_agents(use_cache=False)
         default_ws = str(setup_agent.installer.default_workspace_path())
         completed = {"ok": False, "open_browser": False}
 
         win = tk.Toplevel(root)
         win.title("Personal AI Guardian — Setup Wizard" if first_run else "Protect Folder & Options")
         win.configure(bg=BG)
-        win.geometry("560x625")
-        win.resizable(False, False)
+        win.geometry("640x680")
+        win.minsize(540, 480)
+        win.resizable(True, True)
 
-        tk.Label(win, text="GUIDED WORKSPACE & GUARDRAIL SETUP", bg=BG, fg=CYAN, font=("Sans", 8, "bold")).pack(anchor="w", padx=18, pady=(14, 2))
+        # Pin footer action bar FIRST at bottom so Save / Start button is never clipped on small screens.
+        footer_sep = tk.Frame(win, bg=BORDER, height=1)
+        btn_row = tk.Frame(win, bg=CARD, padx=18, pady=12)
+        btn_row.pack(side="bottom", fill="x")
+        footer_sep.pack(side="bottom", fill="x")
+
+        # Scrollable body above the pinned footer.
+        body_container = tk.Frame(win, bg=BG)
+        body_container.pack(side="top", fill="both", expand=True)
+        canvas = tk.Canvas(body_container, bg=BG, highlightthickness=0)
+        scrollbar = tk.Scrollbar(body_container, orient="vertical", command=canvas.yview)
+        content = tk.Frame(canvas, bg=BG)
+        content_id = canvas.create_window((0, 0), window=content, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        def _sync_scroll(_event=None):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def _sync_width(event):
+            canvas.itemconfigure(content_id, width=event.width)
+
+        def _on_mousewheel(event):
+            delta = -1 * int(event.delta / 120) if abs(event.delta) >= 120 else (-1 if event.delta > 0 else 1)
+            canvas.yview_scroll(delta, "units")
+
+        content.bind("<Configure>", _sync_scroll)
+        canvas.bind("<Configure>", _sync_width)
+        canvas.bind("<MouseWheel>", _on_mousewheel)
+
+        tk.Label(content, text="GUIDED WORKSPACE & GUARDRAIL SETUP", bg=BG, fg=CYAN, font=("Sans", 9, "bold")).pack(anchor="w", padx=18, pady=(14, 2))
         tk.Label(
-            win,
-            text="Configure your protected folder, agent hooks, and safety preset.",
+            content,
+            text="Configure your protected folder, agent hooks, and safety preset. Click Save below to apply.",
             bg=BG,
             fg=MUTED,
-            font=("Sans", 9),
+            font=("Sans", 10),
         ).pack(anchor="w", padx=18, pady=(0, 10))
 
         # 1. Workspace Folder
-        f_box = tk.Frame(win, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
+        f_box = tk.Frame(content, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
         f_box.pack(fill="x", padx=18, pady=(0, 10))
-        tk.Label(f_box, text="1. Work Folder to Protect (default workspace ready)", bg=CARD, fg=TEXT, font=("Sans", 9, "bold")).pack(anchor="w")
+        tk.Label(f_box, text="1. Work Folder to Protect (default workspace ready)", bg=CARD, fg=TEXT, font=("Sans", 10, "bold")).pack(anchor="w")
         folder_var = tk.StringVar(value=default_ws)
         f_row = tk.Frame(f_box, bg=CARD)
         f_row.pack(fill="x", pady=(6, 0))
@@ -308,8 +345,10 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             bg=INPUT,
             fg=TEXT,
             insertbackground=TEXT,
+            highlightbackground=BORDER,
+            highlightthickness=1,
             relief="flat",
-            font=("Monospace", 9),
+            font=("Monospace", 10),
         ).pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
 
         def browse_folder():
@@ -326,21 +365,23 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             f_row,
             text="Browse…",
             command=browse_folder,
-            bg="#1e293b",
+            bg=BTN_BG,
             fg=TEXT,
+            activebackground=BTN_HOVER,
+            activeforeground=TEXT,
             relief="flat",
-            padx=10,
-            pady=4,
+            padx=12,
+            pady=5,
             font=("Sans", 9, "bold"),
             cursor="hand2",
         ).pack(side="right")
 
         # 2. Agent Hooks
-        h_box = tk.Frame(win, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
+        h_box = tk.Frame(content, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
         h_box.pack(fill="x", padx=18, pady=(0, 10))
-        tk.Label(h_box, text="2. Agent Hooks to Install in This Folder", bg=CARD, fg=TEXT, font=("Sans", 9, "bold")).pack(anchor="w", pady=(0, 4))
+        tk.Label(h_box, text="2. Agent Hooks to Install in This Folder", bg=CARD, fg=TEXT, font=("Sans", 10, "bold")).pack(anchor="w", pady=(0, 4))
         hook_vars: dict[str, tk.BooleanVar] = {}
-        any_detected = any(detected.get(s, {}).get("installed") for s in ("codex", "claude-code", "opencode"))
+        any_detected = any(detected.get(s, {}).get("installed") for s in ("codex", "claude-code", "opencode", "deepseek-harness"))
         for slug, label, note in (
             ("codex", "Codex CLI", "writes .codex/hooks.json (run /hooks once in Codex)"),
             ("claude-code", "Claude Code", "writes .claude/settings.json"),
@@ -358,16 +399,18 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
                 variable=v,
                 bg=CARD,
                 fg=TEXT,
-                selectcolor=INPUT,
+                selectcolor="#ffffff",
                 activebackground=CARD,
                 activeforeground=TEXT,
-                font=("Sans", 8),
-            ).pack(anchor="w", pady=1)
+                font=("Sans", 9),
+                wraplength=560,
+                justify="left",
+            ).pack(anchor="w", pady=2)
 
         # 3. Protection Preset
-        p_box = tk.Frame(win, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
+        p_box = tk.Frame(content, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
         p_box.pack(fill="x", padx=18, pady=(0, 10))
-        tk.Label(p_box, text="3. Protection Preset", bg=CARD, fg=TEXT, font=("Sans", 9, "bold")).pack(anchor="w", pady=(0, 4))
+        tk.Label(p_box, text="3. Protection Preset", bg=CARD, fg=TEXT, font=("Sans", 10, "bold")).pack(anchor="w", pady=(0, 4))
         preset_var = tk.StringVar(value="everyday")
         for key, desc in (
             ("everyday", "Everyday Dev (Recommended — default) — auto-allows edits, safe tools & AST-clean Python; still stops on risk"),
@@ -381,23 +424,27 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
                 value=key,
                 bg=CARD,
                 fg=TEXT,
-                selectcolor=INPUT,
+                selectcolor="#ffffff",
                 activebackground=CARD,
                 activeforeground=TEXT,
-                font=("Sans", 8),
-            ).pack(anchor="w", pady=1)
+                font=("Sans", 9),
+                wraplength=560,
+                justify="left",
+            ).pack(anchor="w", pady=2)
 
         # 4. Extra Options
-        o_box = tk.Frame(win, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
-        o_box.pack(fill="x", padx=18, pady=(0, 12))
-        tk.Label(o_box, text="4. Additional Options", bg=CARD, fg=TEXT, font=("Sans", 9, "bold")).pack(anchor="w")
+        o_box = tk.Frame(content, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
+        o_box.pack(fill="x", padx=18, pady=(0, 14))
+        tk.Label(o_box, text="4. Additional Options", bg=CARD, fg=TEXT, font=("Sans", 10, "bold")).pack(anchor="w")
         tk.Label(
             o_box,
             text="Trusted HTTPS domains for GET-only downloads (comma-separated, e.g. arxiv.org, docs.python.org):",
             bg=CARD,
             fg=MUTED,
-            font=("Sans", 8),
-        ).pack(anchor="w", pady=(4, 2))
+            font=("Sans", 9),
+            wraplength=560,
+            justify="left",
+        ).pack(anchor="w", pady=(4, 4))
         domains_var = tk.StringVar(value="arxiv.org" if first_run else "")
         tk.Entry(
             o_box,
@@ -405,9 +452,11 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             bg=INPUT,
             fg=TEXT,
             insertbackground=TEXT,
+            highlightbackground=BORDER,
+            highlightthickness=1,
             relief="flat",
-            font=("Monospace", 9),
-        ).pack(fill="x", ipady=4, pady=(0, 6))
+            font=("Monospace", 10),
+        ).pack(fill="x", ipady=5, pady=(0, 8))
 
         from .config_editor import get_codex_web_search_status
 
@@ -418,11 +467,13 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             variable=disable_web_search_var,
             bg=CARD,
             fg=AMBER,
-            selectcolor=INPUT,
+            selectcolor="#ffffff",
             activebackground=CARD,
-            activeforeground=TEXT,
-            font=("Sans", 8, "bold"),
-        ).pack(anchor="w")
+            activeforeground=AMBER,
+            font=("Sans", 9, "bold"),
+            wraplength=560,
+            justify="left",
+        ).pack(anchor="w", pady=2)
 
         login_var = tk.BooleanVar(value=_autostart_entry_path().exists())
         tk.Checkbutton(
@@ -431,11 +482,11 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             variable=login_var,
             bg=CARD,
             fg=TEXT,
-            selectcolor=INPUT,
+            selectcolor="#ffffff",
             activebackground=CARD,
             activeforeground=TEXT,
-            font=("Sans", 8),
-        ).pack(anchor="w")
+            font=("Sans", 9),
+        ).pack(anchor="w", pady=2)
         open_web_var = tk.BooleanVar(value=first_run)
         tk.Checkbutton(
             o_box,
@@ -443,14 +494,11 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             variable=open_web_var,
             bg=CARD,
             fg=TEXT,
-            selectcolor=INPUT,
+            selectcolor="#ffffff",
             activebackground=CARD,
             activeforeground=TEXT,
-            font=("Sans", 8),
-        ).pack(anchor="w")
-
-        btn_row = tk.Frame(win, bg=BG)
-        btn_row.pack(fill="x", padx=18, pady=(0, 14))
+            font=("Sans", 9),
+        ).pack(anchor="w", pady=2)
 
         def on_submit():
             selected_hooks = [slug for slug, var in hook_vars.items() if var.get()]
@@ -484,15 +532,15 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
 
         tk.Button(
             btn_row,
-            text="Start Protecting" if first_run else "Save & Protect Folder",
+            text="Save & Start Protecting" if first_run else "Save & Protect Folder",
             command=on_submit,
             bg="#0284c7",
-            fg=TEXT,
+            fg=PRIMARY_FG,
             activebackground="#0369a1",
-            activeforeground=TEXT,
+            activeforeground=PRIMARY_FG,
             relief="flat",
-            padx=16,
-            pady=7,
+            padx=18,
+            pady=8,
             font=("Sans", 10, "bold"),
             cursor="hand2",
         ).pack(side="left")
@@ -501,11 +549,13 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             btn_row,
             text="Cancel",
             command=on_cancel,
-            bg=CARD,
-            fg=MUTED,
+            bg=BTN_BG,
+            fg=TEXT,
+            activebackground=BTN_HOVER,
+            activeforeground=TEXT,
             relief="flat",
             padx=14,
-            pady=7,
+            pady=8,
             font=("Sans", 9),
             cursor="hand2",
         ).pack(side="right")
@@ -577,7 +627,7 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             command=lambda m=real_mode, d=dur: set_mode(m, d),
             bg=CARD,
             fg=active_fg,
-            activebackground="#1a2742",
+            activebackground=BTN_ACTIVE,
             activeforeground=TEXT,
             relief="flat",
             padx=10,
@@ -616,7 +666,7 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             command=lambda p=preset_key: set_preset(p),
             bg=CARD,
             fg=fg_color,
-            activebackground="#1a2742",
+            activebackground=BTN_ACTIVE,
             activeforeground=TEXT,
             relief="flat",
             padx=10,
@@ -628,14 +678,14 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         preset_buttons[preset_key] = btn
 
     grants_var = tk.StringVar(value="")
-    grants_bar = tk.Frame(root, bg="#261f0e", highlightbackground=AMBER, highlightthickness=1, padx=10, pady=6)
-    tk.Label(grants_bar, textvariable=grants_var, bg="#261f0e", fg=AMBER, font=("Sans", 8, "bold")).pack(side="left", fill="x", expand=True)
+    grants_bar = tk.Frame(root, bg="#fef3c7", highlightbackground="#f59e0b", highlightthickness=1, padx=10, pady=6)
+    tk.Label(grants_bar, textvariable=grants_var, bg="#fef3c7", fg="#92400e", font=("Sans", 9, "bold")).pack(side="left", fill="x", expand=True)
     tk.Button(
         grants_bar,
         text="Revoke All",
         command=lambda: (api_request(port, get_token(), "/v1/grants/revoke-all", {}), refresh_once()),
-        bg="#7c2d12",
-        fg=TEXT,
+        bg="#dc2626",
+        fg=PRIMARY_FG,
         relief="flat",
         padx=8,
         pady=2,
@@ -703,9 +753,9 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         text="Approve Once",
         command=lambda: resolve_current("approved", "once"),
         bg="#0f766e",
-        fg=TEXT,
+        fg=PRIMARY_FG,
         activebackground="#115e59",
-        activeforeground=TEXT,
+        activeforeground=PRIMARY_FG,
         relief="flat",
         padx=12,
         pady=7,
@@ -727,10 +777,10 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         action_row,
         textvariable=scoped_btn_var,
         command=resolve_scoped,
-        bg="#0369a1",
-        fg=TEXT,
-        activebackground="#075985",
-        activeforeground=TEXT,
+        bg="#0284c7",
+        fg=PRIMARY_FG,
+        activebackground="#0369a1",
+        activeforeground=PRIMARY_FG,
         relief="flat",
         padx=10,
         pady=7,
@@ -744,10 +794,10 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         action_row,
         text="Reject",
         command=lambda: resolve_current("rejected"),
-        bg="#9f1239",
-        fg=TEXT,
-        activebackground="#881337",
-        activeforeground=TEXT,
+        bg="#be123c",
+        fg=PRIMARY_FG,
+        activebackground="#9f1239",
+        activeforeground=PRIMARY_FG,
         relief="flat",
         padx=12,
         pady=7,
@@ -793,9 +843,9 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         text="Open Web Console (Unlocked)",
         command=open_unlocked_console,
         bg="#0284c7",
-        fg=TEXT,
+        fg=PRIMARY_FG,
         activebackground="#0369a1",
-        activeforeground=TEXT,
+        activeforeground=PRIMARY_FG,
         relief="flat",
         padx=12,
         pady=7,
@@ -843,8 +893,8 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             win,
             bg=INPUT,
             fg=TEXT,
-            selectbackground="#1d4ed8",
-            selectforeground=TEXT,
+            selectbackground="#0284c7",
+            selectforeground="#ffffff",
             relief="flat",
             font=("Monospace", 10),
             height=7,
@@ -892,9 +942,9 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             text="+ Add Domain",
             command=lambda: add_domains_text(new_domain_var.get()),
             bg="#0284c7",
-            fg=TEXT,
+            fg=PRIMARY_FG,
             activebackground="#0369a1",
-            activeforeground=TEXT,
+            activeforeground=PRIMARY_FG,
             relief="flat",
             padx=10,
             pady=5,
@@ -910,9 +960,9 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
                 sug_row,
                 text=f"+ {dom}",
                 command=lambda d=dom: add_domains_text(d),
-                bg=CARD,
+                bg=BTN_BG,
                 fg=CYAN,
-                activebackground="#1a2742",
+                activebackground=BTN_ACTIVE,
                 activeforeground=TEXT,
                 relief="flat",
                 padx=6,
@@ -929,10 +979,10 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             footer,
             text="Remove Selected",
             command=remove_selected,
-            bg="#7f1d1d",
-            fg=TEXT,
-            activebackground="#991b1b",
-            activeforeground=TEXT,
+            bg="#be123c",
+            fg=PRIMARY_FG,
+            activebackground="#9f1239",
+            activeforeground=PRIMARY_FG,
             relief="flat",
             padx=10,
             pady=5,
@@ -943,8 +993,10 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             footer,
             text="Done",
             command=win.destroy,
-            bg=CARD,
+            bg=BTN_BG,
             fg=TEXT,
+            activebackground=BTN_HOVER,
+            activeforeground=TEXT,
             relief="flat",
             padx=14,
             pady=5,
@@ -959,9 +1011,9 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         controls,
         text="+ Protect Folder",
         command=add_folder_dialog,
-        bg="#1e293b",
+        bg=BTN_BG,
         fg=TEXT,
-        activebackground="#334155",
+        activebackground=BTN_HOVER,
         activeforeground=TEXT,
         relief="flat",
         padx=12,
@@ -974,9 +1026,9 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         controls,
         text="Trusted Domains",
         command=open_trusted_domains_dialog,
-        bg="#1e293b",
+        bg=BTN_BG,
         fg=CYAN,
-        activebackground="#334155",
+        activebackground=BTN_HOVER,
         activeforeground=TEXT,
         relief="flat",
         padx=12,
@@ -1014,10 +1066,10 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         command=on_codex_web_search_toggle,
         bg=BG,
         fg=AMBER,
-        selectcolor=INPUT,
+        selectcolor="#ffffff",
         activebackground=BG,
-        activeforeground=TEXT,
-        font=("Sans", 8, "bold"),
+        activeforeground=AMBER,
+        font=("Sans", 9, "bold"),
     ).pack(side="left")
 
     autostart_var = tk.BooleanVar(value=_autostart_entry_path().exists())
@@ -1036,10 +1088,10 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         command=on_autostart_toggle,
         bg=BG,
         fg=MUTED,
-        selectcolor=INPUT,
+        selectcolor="#ffffff",
         activebackground=BG,
         activeforeground=TEXT,
-        font=("Sans", 8),
+        font=("Sans", 9),
     ).pack(side="right")
 
     service_btn_var = tk.StringVar(value="Stop Service")
@@ -1047,9 +1099,9 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
         controls,
         textvariable=service_btn_var,
         command=toggle_service,
-        bg=INPUT,
+        bg=BTN_BG,
         fg=MUTED,
-        activebackground="#1e293b",
+        activebackground=BTN_HOVER,
         activeforeground=TEXT,
         relief="flat",
         padx=12,
@@ -1092,9 +1144,9 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
             is_active = (key == "paused_10m" and mode == "paused" and bool(mode_until)) or (
                 key == "paused" and mode == "paused" and not mode_until
             ) or (key == mode and mode != "paused")
-            btn.configure(bg="#1d2f4d" if is_active else CARD)
+            btn.configure(bg=BTN_ACTIVE if is_active else CARD)
         for key, btn in preset_buttons.items():
-            btn.configure(bg="#1d2f4d" if key == preset else CARD)
+            btn.configure(bg=BTN_ACTIVE if key == preset else CARD)
         ws_info = ((snap.get("health") or {}).get("codex_web_search") or {})
         if "disabled" in ws_info:
             codex_ws_var.set(bool(ws_info["disabled"]))

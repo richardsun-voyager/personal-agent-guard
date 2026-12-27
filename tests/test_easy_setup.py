@@ -102,7 +102,8 @@ class EasySetupAndManagerTests(unittest.TestCase):
         self.assertFalse(changed2)
         self.assertEqual(ids2, ["project_1"])
 
-        # Add new client (deepseek-harness) and a second project without losing custom edits.
+        # Add a second project to a default client (deepseek-harness) and add an optional client (hermes)
+        # without losing custom edits.
         custom = self.config.read_text().replace("block_threshold = 8", "block_threshold = 12")
         self.config.write_text(custom)
         data3, changed3, ids3 = self.setup_agent.ensure_project_and_client(
@@ -111,8 +112,15 @@ class EasySetupAndManagerTests(unittest.TestCase):
         self.assertTrue(changed3)
         self.assertEqual(ids3, ["project_2"])
         self.assertEqual(data3["profiles"]["default"]["block_threshold"], 12)
-        self.assertEqual(data3["clients"]["deepseek-harness"]["projects"], ["project_2"])
+        self.assertEqual(data3["clients"]["deepseek-harness"]["projects"], ["project_1", "project_2"])
         self.assertEqual(tomllib.loads(self.config.read_text())["projects"]["project_2"]["root"], str(self.project2))
+
+        data4, changed4, ids4 = self.setup_agent.ensure_project_and_client(
+            self.config, [self.project2], "hermes"
+        )
+        self.assertTrue(changed4)
+        self.assertEqual(ids4, ["project_2"])
+        self.assertEqual(data4["clients"]["hermes"]["projects"], ["project_2"])
 
     def test_merge_opencode_config_preserves_keys_and_is_idempotent(self):
         oc = self.project / "opencode.json"
@@ -228,6 +236,39 @@ class EasySetupAndManagerTests(unittest.TestCase):
                 self.assertTrue(self.manage.is_healthy(port))
             finally:
                 self.manage.stop_service(cfg=auto_cfg, port=port)
+
+    def test_detect_installed_agents_macos_dirs_and_missing_safe(self):
+        from guardian import health_check
+
+        fake_home = self.base / "home_detect"
+        fake_home.mkdir()
+        health_check.clear_detection_cache()
+
+        # When nothing is installed on a clean machine, returns False cleanly without errors.
+        with patch.object(Path, "home", return_value=fake_home), \
+                patch.object(health_check, "_extra_bin_dirs", return_value=(fake_home / ".opencode/bin", fake_home / ".local/bin")), \
+                patch.object(health_check.shutil, "which", return_value=None):
+            empty = health_check.detect_installed_agents(use_cache=False)
+            for slug in ("claude-code", "codex", "opencode", "deepseek-harness", "hermes", "openclaw"):
+                self.assertIn(slug, empty)
+                self.assertFalse(empty[slug]["installed"])
+
+        # Detects OpenCode via ~/.opencode/bin/opencode and DSH via ~/.dsh even with minimal PATH.
+        oc_bin = fake_home / ".opencode/bin/opencode"
+        oc_bin.parent.mkdir(parents=True)
+        oc_bin.write_text("#!/bin/sh\nexit 0\n")
+        oc_bin.chmod(0o755)
+        (fake_home / ".dsh").mkdir()
+
+        with patch.object(Path, "home", return_value=fake_home), \
+                patch.object(health_check, "_extra_bin_dirs", return_value=(fake_home / ".opencode/bin", fake_home / ".local/bin")), \
+                patch.object(health_check.shutil, "which", return_value=None):
+            found = health_check.detect_installed_agents(use_cache=False)
+            self.assertTrue(found["opencode"]["installed"])
+            self.assertEqual(found["opencode"]["binary"], str(oc_bin))
+            self.assertTrue(found["deepseek-harness"]["installed"])
+            self.assertFalse(found["openclaw"]["installed"])
+            self.assertFalse(found["hermes"]["installed"])
 
 
 if __name__ == "__main__":

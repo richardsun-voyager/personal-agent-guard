@@ -602,7 +602,7 @@ function buildEventRow(event) {
       protectBtn.disabled = true
       try {
         const installed = snapshot?.health?.installed_agents || {}
-        const hooks = ["codex", "claude-code", "opencode"].filter((slug) => installed[slug]?.installed)
+        const hooks = ["codex", "claude-code", "opencode", "deepseek-harness"].filter((slug) => installed[slug]?.installed)
         const res = await api("/v1/config/projects", {
           root: decision.unprotected_cwd,
           install_hooks: hooks.length ? hooks : [event.client],
@@ -923,10 +923,15 @@ function renderHealthCheck(data) {
         repairBtn.disabled = true
         try {
           const installed = health.installed_agents || {}
-          const targets = ["codex", "claude-code", "opencode"].filter((slug) => installed[slug]?.installed)
+          const configuredClients = new Set(data.clients || [])
+          const hookable = ["codex", "claude-code", "opencode", "deepseek-harness"]
+          const targets = hookable.filter(
+            (slug) => installed[slug]?.installed || (proj.hooks?.[slug] && proj.hooks[slug].status !== "not_installed"),
+          )
+          const fallback = hookable.filter((slug) => configuredClients.has(slug))
           const res = await api("/v1/health/repair", {
             project_id: proj.project_id,
-            agents: targets.length ? targets : ["codex", "claude-code"],
+            agents: targets.length ? targets : (fallback.length ? fallback : ["codex", "claude-code", "opencode", "deepseek-harness"]),
           })
           const summary = Object.entries(res.hooks || {}).map(([k, v]) => `${k}: ${v}`).join(", ")
           showToast(`Hooks updated for ${proj.project_id} (${summary})`)
@@ -942,8 +947,9 @@ function renderHealthCheck(data) {
       head.append(btnRow)
       card.append(head, node("div", proj.root, "kv-path"))
 
+      const configuredClients = new Set(data.clients || [])
       for (const [slug, info] of Object.entries(proj.hooks || {})) {
-        if (info.status === "not_installed" && !info.agent_installed) continue
+        if (info.status === "not_installed" && !info.agent_installed && !configuredClients.has(slug)) continue
         const [label, cls] = statusMeta[info.status] || [info.status.toUpperCase(), "badge-neutral"]
         const row = node("div", undefined, "health-agent-row")
         const top = node("div", undefined, "approval-badges")

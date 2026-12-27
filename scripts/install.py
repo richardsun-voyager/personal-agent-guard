@@ -19,7 +19,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from guardian import toml_compat as tomllib
 
-CLIENTS = ("claude-code", "codex", "openclaw", "hermes", "opencode")
+CLIENTS = ("claude-code", "codex", "opencode", "deepseek-harness")
 
 
 def write_private(path, text, executable=False):

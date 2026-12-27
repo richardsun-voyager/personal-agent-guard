@@ -254,7 +254,7 @@ def handler_for(guardian):
                     project_id = str(payload.get("project_id") or "")
                     if project_id not in guardian.config.projects:
                         raise ValueError(f"Unknown project_id: {project_id}")
-                    agents = payload.get("agents") or ["codex", "claude-code", "opencode"]
+                    agents = payload.get("agents") or ["codex", "claude-code", "opencode", "deepseek-harness"]
                     if not isinstance(agents, list) or not all(isinstance(a, str) for a in agents):
                         raise ValueError("agents must be a list of strings")
                     repaired = repair_project_hooks(

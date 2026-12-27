@@ -3,27 +3,27 @@
 }
 
 :root {
-  color-scheme: dark;
-  --bg: #070b14;
-  --bg-elevated: #0d1424;
-  --bg-card: #111a2e;
-  --bg-card-hover: #16223b;
-  --bg-input: #0a101e;
-  --border: rgba(148, 163, 184, 0.14);
-  --border-strong: rgba(148, 163, 184, 0.26);
-  --text: #e2e8f0;
-  --text-strong: #f8fafc;
-  --muted: #94a3b8;
+  color-scheme: light;
+  --bg: #f4f7fb;
+  --bg-elevated: #ffffff;
+  --bg-card: #ffffff;
+  --bg-card-hover: #f1f5f9;
+  --bg-input: #f8fafc;
+  --border: rgba(15, 23, 42, 0.12);
+  --border-strong: rgba(15, 23, 42, 0.24);
+  --text: #1e293b;
+  --text-strong: #0f172a;
+  --muted: #475569;
   --subtle: #64748b;
-  --cyan: #38bdf8;
-  --teal: #2dd4bf;
-  --amber: #fbbf24;
-  --rose: #fb7185;
-  --rose-strong: #f43f5e;
-  --slate-bar: #475569;
+  --cyan: #0369a1;
+  --teal: #0f766e;
+  --amber: #b45309;
+  --rose: #be123c;
+  --rose-strong: #e11d48;
+  --slate-bar: #94a3b8;
   --radius: 12px;
   --radius-sm: 8px;
-  --shadow: 0 12px 32px rgba(2, 6, 23, 0.45);
+  --shadow: 0 6px 20px rgba(15, 23, 42, 0.07);
   --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 }
@@ -43,8 +43,8 @@ html, body {
 
 body {
   background-image:
-    radial-gradient(ellipse 80% 50% at 50% -15%, rgba(56, 189, 248, 0.11), transparent 65%),
-    radial-gradient(ellipse 50% 40% at 90% 10%, rgba(45, 212, 191, 0.06), transparent 60%);
+    radial-gradient(ellipse 80% 50% at 50% -15%, rgba(14, 165, 233, 0.08), transparent 65%),
+    radial-gradient(ellipse 50% 40% at 90% 10%, rgba(20, 184, 166, 0.06), transparent 60%);
   background-attachment: fixed;
 }
 
@@ -64,7 +64,7 @@ body {
   justify-content: space-between;
   gap: 16px;
   padding: 14px 20px;
-  background: rgba(13, 20, 36, 0.85);
+  background: rgba(255, 255, 255, 0.94);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
@@ -154,7 +154,7 @@ p {
   font-size: 12px;
   font-weight: 500;
   border: 1px solid var(--border-strong);
-  background: rgba(15, 23, 42, 0.9);
+  background: #ffffff;
   white-space: nowrap;
 }
 
@@ -207,17 +207,17 @@ p {
   max-width: 420px;
   padding: 12px 16px;
   border-radius: var(--radius-sm);
-  background: #102033;
-  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: #f0f9ff;
+  border: 1px solid rgba(3, 105, 161, 0.35);
   color: var(--text-strong);
   font-size: 13px;
   box-shadow: var(--shadow);
 }
 
 .toast-error {
-  background: #2b121c;
-  border-color: rgba(251, 113, 133, 0.55);
-  color: #ffe4e6;
+  background: #fff1f2;
+  border-color: rgba(190, 18, 60, 0.45);
+  color: #881337;
 }
 
 /* Login Gate */
@@ -348,24 +348,24 @@ input:focus, select:focus {
 }
 
 .btn-approve {
-  background: rgba(13, 148, 136, 0.22);
-  border-color: rgba(45, 212, 191, 0.5);
-  color: #5eead4;
+  background: #ccfbf1;
+  border-color: rgba(15, 118, 110, 0.45);
+  color: #115e59;
 }
 
 .btn-approve:hover:not(:disabled) {
-  background: rgba(13, 148, 136, 0.36);
+  background: #99f6e4;
   border-color: var(--teal);
 }
 
 .btn-reject {
-  background: rgba(244, 63, 94, 0.12);
-  border-color: rgba(251, 113, 133, 0.45);
-  color: #fda4af;
+  background: #ffe4e6;
+  border-color: rgba(190, 18, 60, 0.4);
+  color: #9f1239;
 }
 
 .btn-reject:hover:not(:disabled) {
-  background: rgba(244, 63, 94, 0.24);
+  background: #fecdd3;
   border-color: var(--rose);
 }
 
@@ -456,7 +456,7 @@ input:focus, select:focus {
   line-height: 1.1;
 }
 
-.kpi-cyan .kpi-value { color: #7dd3fc; }
+.kpi-cyan .kpi-value { color: var(--cyan); }
 .kpi-amber .kpi-value { color: var(--amber); }
 .kpi-rose .kpi-value { color: var(--rose); }
 .kpi-teal .kpi-value { color: var(--teal); }
@@ -762,7 +762,7 @@ input:focus, select:focus {
 .session-group {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  background: rgba(7, 11, 20, 0.45);
+  background: #f8fafc;
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
@@ -996,21 +996,21 @@ input:focus, select:focus {
 }
 
 .btn-scoped {
-  background: rgba(56, 189, 248, 0.16);
-  border-color: rgba(56, 189, 248, 0.45);
-  color: #7dd3fc;
+  background: #e0f2fe;
+  border-color: rgba(3, 105, 161, 0.4);
+  color: #075985;
 }
 
 .btn-scoped:hover:not(:disabled) {
-  background: rgba(56, 189, 248, 0.28);
+  background: #bae6fd;
   border-color: var(--cyan);
 }
 
 .scope-warning-note {
   font-size: 12px;
-  color: #fde68a;
-  background: rgba(251, 191, 36, 0.08);
-  border: 1px solid rgba(251, 191, 36, 0.28);
+  color: #92400e;
+  background: #fef3c7;
+  border: 1px solid rgba(180, 83, 9, 0.3);
   border-radius: 6px;
   padding: 7px 10px;
   line-height: 1.45;
@@ -1039,17 +1039,17 @@ input:focus, select:focus {
 }
 
 .diff-add {
-  background: rgba(45, 212, 191, 0.12);
-  color: #99f6e4;
+  background: #dcfce7;
+  color: #166534;
 }
 
 .diff-del {
-  background: rgba(244, 63, 94, 0.13);
-  color: #fecdd3;
+  background: #ffe4e6;
+  color: #9f1239;
 }
 
 .diff-meta {
-  background: rgba(56, 189, 248, 0.1);
+  background: #e0f2fe;
   color: var(--cyan);
   font-weight: 600;
 }
@@ -1166,7 +1166,7 @@ pre {
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.55;
-  color: #cbd5e1;
+  color: var(--text);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   max-height: 360px;
@@ -1366,9 +1366,9 @@ pre {
 .setup-hint {
   padding: 12px 14px;
   border-radius: var(--radius-sm);
-  background: rgba(251, 191, 36, 0.09);
-  border: 1px solid rgba(251, 191, 36, 0.35);
-  color: #fde68a;
+  background: #fef3c7;
+  border: 1px solid rgba(180, 83, 9, 0.35);
+  color: #92400e;
   font-size: 12.5px;
   line-height: 1.5;
   margin-bottom: 14px;

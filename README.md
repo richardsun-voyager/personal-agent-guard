@@ -95,7 +95,7 @@ Opens the setup wizard where you can pick your project folder, select agent hook
 ```bash
 bash start.sh
 ```
-Starts Guardian locally at **`http://127.0.0.1:8765`** and opens the unlocked dark web console in your browser.
+Starts Guardian locally at **`http://127.0.0.1:8765`** and opens the unlocked web console in your browser.
 
 ### Step 3 — Protect a project folder and verify
 
@@ -185,7 +185,7 @@ For a deep dive into the deterministic prompt-injection and static-analysis desi
 
 | Path | Purpose |
 |---|---|
-| `guardian/` | Policy engine, local HTTP API, SQLite store, dark web console, desktop companion app, notifications, trajectory analysis |
+| `guardian/` | Policy engine, local HTTP API, SQLite store, web console, desktop companion app, notifications, trajectory analysis |
 | `adapters/` | Thin fail-closed adapters for Claude Code, Codex, OpenCode, Hermes, OpenClaw, and DeepSeek Harness ([details](adapters/README.md)) |
 | `clients/` | Shared JavaScript Guardian client |
 | `setup/` | Per-agent guided CLI setup scripts |

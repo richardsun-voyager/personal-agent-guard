@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
 import sys
+import time
 from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[1]
+_DETECT_CACHE_TTL_SECONDS = 30.0
+_DETECT_CACHE: dict[str, Any] = {"key": None, "expires": 0.0, "value": None}
 
 
 def _load_script(name: str, rel: str):
@@ -21,24 +25,96 @@ def _load_script(name: str, rel: str):
     return mod
 
 
-def detect_installed_agents() -> dict[str, dict[str, Any]]:
-    """Detect supported local AI coding agents available on this machine."""
+def clear_detection_cache() -> None:
+    """Clear the cached agent-detection result (primarily for tests)."""
+    _DETECT_CACHE["key"] = None
+    _DETECT_CACHE["expires"] = 0.0
+    _DETECT_CACHE["value"] = None
+
+
+def _extra_bin_dirs(home: Path) -> tuple[Path, ...]:
+    return (
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+        home / ".opencode/bin",
+        home / ".local/bin",
+        home / ".bun/bin",
+    )
+
+
+def _find_binary(names: tuple[str, ...], extra_dirs: tuple[Path, ...]) -> str | None:
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    for directory in extra_dirs:
+        if not directory.is_dir():
+            continue
+        for name in names:
+            candidate = directory / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return None
+
+
+def detect_installed_agents(*, use_cache: bool = True) -> dict[str, dict[str, Any]]:
+    """Detect supported local AI coding agents available on this machine.
+
+    Searches both the current PATH and common macOS/Linux user install locations
+    (e.g., Homebrew, ~/.opencode/bin, ~/.local/bin, ~/.bun/bin, /Applications)
+    so GUI/LaunchAgent processes with minimal PATH still detect installed tools.
+    Results are cached briefly (30s) so dashboard polling incurs zero extra I/O.
+    """
     home = Path.home()
-    probes = {
-        "claude-code": ("Claude Code", shutil.which("claude"), (home / ".claude").exists()),
-        "codex": ("Codex CLI", shutil.which("codex"), (home / ".codex").exists()),
-        "opencode": ("OpenCode", shutil.which("opencode"), (home / ".config/opencode").exists()),
-        "hermes": ("Hermes", shutil.which("hermes"), (home / ".hermes").exists()),
-        "openclaw": ("OpenClaw", shutil.which("openclaw"), (home / ".openclaw").exists()),
+    cache_key = (str(home), os.environ.get("PATH", ""))
+    now = time.monotonic()
+    if use_cache and _DETECT_CACHE["key"] == cache_key and now < _DETECT_CACHE["expires"] and _DETECT_CACHE["value"] is not None:
+        return {slug: dict(info) for slug, info in _DETECT_CACHE["value"].items()}
+
+    extra_dirs = _extra_bin_dirs(home)
+    specs: dict[str, tuple[str, tuple[str, ...], tuple[Path, ...]]] = {
+        "claude-code": ("Claude Code", ("claude",), (home / ".claude",)),
+        "codex": ("Codex CLI", ("codex",), (home / ".codex",)),
+        "opencode": (
+            "OpenCode",
+            ("opencode",),
+            (
+                home / ".config/opencode",
+                home / ".opencode",
+                home / ".local/share/opencode",
+                home / "Library/Application Support/opencode",
+                Path("/Applications/OpenCode.app"),
+                home / "Applications/OpenCode.app",
+            ),
+        ),
+        "deepseek-harness": (
+            "DeepSeek Harness (DSH)",
+            ("dsh", "deepseek-harness"),
+            (
+                home / ".dsh",
+                home / ".config/deepseek-harness",
+                home / ".deepseek-harness",
+            ),
+        ),
+        "hermes": ("Hermes", ("hermes",), (home / ".hermes",)),
+        "openclaw": ("OpenClaw", ("openclaw",), (home / ".openclaw",)),
     }
-    return {
-        slug: {
+
+    result: dict[str, dict[str, Any]] = {}
+    for slug, (label, binaries, markers) in specs.items():
+        binary = _find_binary(binaries, extra_dirs)
+        has_marker = any(marker.exists() for marker in markers)
+        result[slug] = {
             "label": label,
-            "installed": bool(binary or has_dir),
+            "installed": bool(binary or has_marker),
             "binary": binary,
         }
-        for slug, (label, binary, has_dir) in probes.items()
-    }
+
+    if use_cache:
+        _DETECT_CACHE["key"] = cache_key
+        _DETECT_CACHE["expires"] = now + _DETECT_CACHE_TTL_SECONDS
+        _DETECT_CACHE["value"] = {slug: dict(info) for slug, info in result.items()}
+    return result
 
 
 def _extract_command_script_path(command: str) -> str | None:

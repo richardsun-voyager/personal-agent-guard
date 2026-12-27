@@ -27,14 +27,19 @@ projects = ["my_project"]
 profile = "default"
 projects = ["my_project"]
 
-[clients.openclaw]
-profile = "default"
-projects = ["my_project"]
-
-[clients.hermes]
-profile = "default"
-projects = ["my_project"]
-
 [clients.opencode]
 profile = "default"
 projects = ["my_project"]
+
+[clients.deepseek-harness]
+profile = "default"
+projects = ["my_project"]
+
+# Optional agents — added automatically when you run setup/setup-openclaw.sh or setup/setup-hermes.sh:
+# [clients.openclaw]
+# profile = "default"
+# projects = ["my_project"]
+#
+# [clients.hermes]
+# profile = "default"
+# projects = ["my_project"]
