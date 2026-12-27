@@ -186,6 +186,10 @@ class DshDesktopWatcherTests(unittest.TestCase):
 
         fake_home = self.base / "home_opt"
         fake_home.mkdir()
+        fake_hermes = fake_home / ".local/bin/hermes"
+        fake_hermes.parent.mkdir(parents=True)
+        fake_hermes.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_hermes.chmod(0o755)
         with patch.object(Path, "home", return_value=fake_home):
             res = repair_project_hooks(
                 self.project,
@@ -195,7 +199,7 @@ class DshDesktopWatcherTests(unittest.TestCase):
                 project_id="proj1",
             )
         self.assertIn("openclaw", res)
-        self.assertIn("hermes", res)
+        self.assertIn("installed & enabled", res["hermes"])
         self.guard.reload_config()
         self.assertIn("openclaw", self.guard.config.clients)
         self.assertIn("hermes", self.guard.config.clients)

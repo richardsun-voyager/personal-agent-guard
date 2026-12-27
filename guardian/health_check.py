@@ -409,8 +409,12 @@ def repair_project_hooks(
             elif agent == "hermes":
                 if config_path is not None and Path(config_path).exists():
                     setup.ensure_project_and_client(Path(config_path), [resolved], "hermes")
-                setup.install_hermes_plugin(Path.home() / ".hermes/plugins", ROOT / "adapters/hermes", auto_enable=False)
-                results[agent] = "client granted + plugin linked (run `hermes plugins enable tool-guard`)"
+                enabled = setup.install_hermes_plugin(Path.home() / ".hermes/plugins", ROOT / "adapters/hermes", auto_enable=True)
+                results[agent] = (
+                    "installed & enabled (restart Hermes to activate)"
+                    if enabled
+                    else "linked (run `hermes plugins enable tool-guard` and restart Hermes)"
+                )
             elif agent == "openclaw":
                 if config_path is not None and Path(config_path).exists():
                     setup.ensure_project_and_client(Path(config_path), [resolved], "openclaw")

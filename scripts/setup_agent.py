@@ -228,8 +228,20 @@ def merge_opencode_config(config_path: Path, plugin_dir: Path) -> None:
     print(f"OpenCode plugin configuration written: {config_path}")
 
 
-def install_hermes_plugin(plugins_dir: Path, adapter_dir: Path, *, auto_enable: bool = False) -> None:
-    """Link adapters/hermes into ~/.hermes/plugins/tool-guard safely."""
+def _find_hermes_binary() -> str | None:
+    found = shutil.which("hermes")
+    if found:
+        return found
+    home = Path.home()
+    for d in (Path("/opt/homebrew/bin"), Path("/usr/local/bin"), home / ".local/bin", home / ".hermes/bin"):
+        cand = d / "hermes"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def install_hermes_plugin(plugins_dir: Path, adapter_dir: Path, *, auto_enable: bool = False) -> bool:
+    """Link adapters/hermes into ~/.hermes/plugins/tool-guard safely. Returns True if enabled."""
     plugins_dir.mkdir(parents=True, exist_ok=True)
     target = plugins_dir / "tool-guard"
     resolved_adapter = adapter_dir.resolve()
@@ -251,15 +263,19 @@ def install_hermes_plugin(plugins_dir: Path, adapter_dir: Path, *, auto_enable: 
         target.symlink_to(resolved_adapter)
         print(f"Hermes plugin linked: {target} -> {resolved_adapter}")
 
-    hermes_bin = shutil.which("hermes")
+    hermes_bin = _find_hermes_binary()
     if hermes_bin and auto_enable:
-        res = subprocess.run([hermes_bin, "plugins", "enable", "tool-guard"], capture_output=True, text=True)
-        if res.returncode == 0:
+        try:
+            res = subprocess.run([hermes_bin, "plugins", "enable", "tool-guard"], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            res = None
+        if res is not None and res.returncode == 0:
             print("Enabled Hermes plugin: tool-guard")
-        else:
-            print("Could not run `hermes plugins enable tool-guard` automatically; run it manually in your terminal.")
-    else:
-        print("Next step in Hermes: run `hermes plugins enable tool-guard` and restart Hermes.")
+            return True
+        print("Could not run `hermes plugins enable tool-guard` automatically; run it manually in your terminal.")
+        return False
+    print("Next step in Hermes: run `hermes plugins enable tool-guard` and restart Hermes.")
+    return False
 
 
 def setup_openclaw_adapter(adapter_dir: Path, *, build: bool = False, auto_link: bool = False) -> None:
