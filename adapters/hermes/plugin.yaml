@@ -6,3 +6,5 @@ provides_hooks:
   - post_tool_call
   - pre_approval_request
   - post_approval_response
+  - on_session_start
+  - on_session_end

@@ -1,6 +1,7 @@
 """Thin Hermes adapter. Policies and approvals belong to the independent Guardian."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -15,9 +16,20 @@ from guardian.client import evaluate, event
 from guardian.prompt_injection import scan_untrusted_text
 
 TOOL_NAMES = {
-    'terminal': 'exec', 'bash': 'exec', 'shell': 'exec',
+    'terminal': 'exec', 'bash': 'exec', 'shell': 'exec', 'execute_code': 'exec',
     'patch': 'apply_patch', 'write': 'write_file', 'read': 'read_file',
+    'search_files': 'search', 'find_files': 'search', 'web_extract': 'web_fetch',
 }
+
+
+def _resolve_cwd(arguments: dict[str, Any], kwargs: dict[str, Any]) -> str | None:
+    for candidate in (arguments.get('cwd'), arguments.get('workdir'), kwargs.get('cwd')):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
 
 
 def before_tool_call(tool_name: str, args: dict | None = None, task_id: str = '', **kwargs: Any):
@@ -26,8 +38,9 @@ def before_tool_call(tool_name: str, args: dict | None = None, task_id: str = ''
         if not isinstance(arguments, dict):
             raise ValueError('Tool arguments must be an object')
         arguments = dict(arguments)
-        if kwargs.get('cwd') and 'cwd' not in arguments:
-            arguments['cwd'] = kwargs['cwd']
+        cwd = _resolve_cwd(arguments, kwargs)
+        if cwd and 'cwd' not in arguments:
+            arguments['cwd'] = cwd
         result = evaluate('hermes', {
             'tool_name': TOOL_NAMES.get(tool_name.lower(), tool_name),
             'native_tool_name': tool_name,
@@ -41,6 +54,7 @@ def before_tool_call(tool_name: str, args: dict | None = None, task_id: str = ''
         approval = f" (approval ID: {result['approval_id']}; review in Guardian and submit an exact retry)" if result.get('approval_id') else ''
         return {'action': 'block', 'message': f"Guardian: {result.get('reason', 'Blocked')}{approval}"}
     except Exception as exc:
+        print(f'Guardian pre_tool_call fail-closed error: {exc}', file=sys.stderr)
         return {'action': 'block', 'message': f'Guardian unavailable; failing closed: {exc}'}
 
 
@@ -74,8 +88,21 @@ def post_approval_response(command='', choice='', session_key='', **kwargs):
     observe('permission.resolved', session_id=session_key, choice=choice)
 
 
+def on_session_start(session_id='', **kwargs):
+    observe('session.started', session_id=session_id or kwargs.get('task_id') or None)
+
+
+def on_session_end(session_id='', **kwargs):
+    observe('session.ended', session_id=session_id or kwargs.get('task_id') or None)
+
+
 def register(ctx):
     ctx.register_hook('pre_tool_call', before_tool_call)
     ctx.register_hook('post_tool_call', post_tool_call)
     ctx.register_hook('pre_approval_request', pre_approval_request)
     ctx.register_hook('post_approval_response', post_approval_response)
+    for hook_name, fn in (('on_session_start', on_session_start), ('on_session_end', on_session_end)):
+        try:
+            ctx.register_hook(hook_name, fn)
+        except Exception:
+            pass
