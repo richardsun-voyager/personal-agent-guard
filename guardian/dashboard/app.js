@@ -519,6 +519,7 @@ function renderClientBreakdown(data) {
 function buildEventRow(event) {
   const decision = event.body?.decision
   const effect = decision?.decision || ""
+  const isShadow = Boolean(decision?.shadow_audit || decision?.observed_only || event.body?.observed_only)
   const rowTone =
     effect === "allow"
       ? "event-row-allow"
@@ -537,8 +538,13 @@ function buildEventRow(event) {
           ? "badge-block"
           : "badge-neutral"
 
-  const badgeLabel =
-    effect === "approval_required"
+  const badgeLabel = isShadow && effect
+    ? (effect === "approval_required"
+      ? "AUDIT · WOULD REVIEW"
+      : effect === "block"
+        ? "AUDIT · WOULD BLOCK"
+        : "OBSERVED · OK")
+    : effect === "approval_required"
       ? "REVIEW"
       : effect
         ? effect.toUpperCase()
@@ -551,6 +557,9 @@ function buildEventRow(event) {
     node("span", badgeLabel, `decision-badge ${badgeClass}`),
     node("span", event.client, "chip"),
   )
+  if (isShadow) {
+    left.append(node("span", "observe-only", "chip"))
+  }
   if (event.session) {
     left.append(node("span", `session:${event.session.slice(0, 18)}`, "chip"))
   }
@@ -586,6 +595,16 @@ function buildEventRow(event) {
 
   if (decision?.reason) {
     row.append(node("div", decision.reason, "event-reason"))
+  }
+
+  if (isShadow && (effect === "approval_required" || effect === "block")) {
+    row.append(
+      node(
+        "div",
+        "ℹ Observed from desktop session log (already executed — audit finding only, no approval action needed).",
+        "muted",
+      ),
+    )
   }
 
   if (Array.isArray(decision?.warnings) && decision.warnings.length) {

@@ -791,9 +791,17 @@ class Guardian:
                 taint_state["updated"] = time.time()
                 self.store.save_taint(client, instance_id, session_id, taint_state)
 
+            raw_reason = str(result.get("reason") or "")
+            if result.get("decision") == "approval_required":
+                shadow_reason = f"[Audit · {source_label}] Would require approval in live mode: {raw_reason} (already executed; audit only)"
+            elif result.get("decision") == "block":
+                shadow_reason = f"[Audit · {source_label}] Would block in live mode: {raw_reason} (already executed; audit only)"
+            else:
+                shadow_reason = f"[Observed · {source_label}] {raw_reason}"
+
             final_result = {
                 **result,
-                "reason": f"[Observed · {source_label}] {result.get('reason', '')}",
+                "reason": shadow_reason,
                 "decision_id": uuid.uuid4().hex,
                 "policy_version": version,
                 "matched_rules": rules,

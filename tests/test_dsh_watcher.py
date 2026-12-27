@@ -141,6 +141,7 @@ class DshDesktopWatcherTests(unittest.TestCase):
 
         self.assertEqual(by_call["call-rm-1"]["decision"], "block")
         self.assertTrue(by_call["call-rm-1"]["observed_only"])
+        self.assertIn("[Audit · DSH Desktop] Would block in live mode:", by_call["call-rm-1"]["reason"])
 
         # Raw prompt-injection text must NOT be persisted in SQLite event bodies, only taint signal.
         all_bodies = json.dumps(dsh_events)
