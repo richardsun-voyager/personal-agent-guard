@@ -152,6 +152,32 @@ class EasySetupAndManagerTests(unittest.TestCase):
         self.assertEqual(existing.resolve(), adapter.resolve())
         self.assertEqual(len(list(plugins_dir.glob("tool-guard.backup-*"))), 1)
 
+    def test_install_hermes_plugin_self_contained_copy_avoids_tcc_symlink(self):
+        plugins_dir = self.base / "hermes_plugins_copy"
+        adapter = ROOT / "adapters/hermes"
+        self.setup_agent.install_hermes_plugin(
+            plugins_dir, adapter, auto_enable=False, copy_self_contained=True
+        )
+        target = plugins_dir / "tool-guard"
+        self.assertTrue(target.is_dir())
+        self.assertFalse(target.is_symlink())
+        self.assertTrue((target / "plugin.yaml").is_file())
+        self.assertTrue((target / "__init__.py").is_file())
+        self.assertTrue((target / "guardian/client.py").is_file())
+        self.assertTrue((target / "guardian/prompt_injection.py").is_file())
+        # Verify the self-contained plugin imports cleanly without referencing ROOT.
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import importlib.util; spec=importlib.util.spec_from_file_location('tg', {json.dumps(str(target / '__init__.py'))}); "
+                "m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); assert callable(m.before_tool_call)",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+
     def test_write_dsh_env_creates_private_non_secret_helper(self):
         env_path = self.setup_agent.write_dsh_env(self.project, "project_1", Path("/usr/bin/python3"), self.state)
         text = env_path.read_text()

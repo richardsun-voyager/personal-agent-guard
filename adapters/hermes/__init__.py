@@ -5,9 +5,12 @@ from pathlib import Path
 import sys
 from typing import Any
 
-# Linked checkout works directly; copied installations need the repository package
-# installed in the same Python environment as Hermes (see README).
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+# Self-contained copies vendor `guardian/` inside this plugin folder (avoiding macOS TCC
+# errors when the checkout lives in ~/Documents). Linked checkouts import from parents[2].
+_HERE = Path(__file__).resolve().parent
+_GUARDIAN_IMPORT_ROOT = _HERE if (_HERE / "guardian").is_dir() else _HERE.parents[2]
+if str(_GUARDIAN_IMPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_GUARDIAN_IMPORT_ROOT))
 from guardian.client import evaluate, event
 from guardian.prompt_injection import scan_untrusted_text
 

@@ -233,20 +233,71 @@ def _find_hermes_binary() -> str | None:
     if found:
         return found
     home = Path.home()
-    for d in (Path("/opt/homebrew/bin"), Path("/usr/local/bin"), home / ".local/bin", home / ".hermes/bin"):
+    for d in (
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+        home / ".local/bin",
+        home / ".hermes/bin",
+        home / ".hermes/venv/bin",
+        home / ".hermes/hermes-agent/venv/bin",
+    ):
         cand = d / "hermes"
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
     return None
 
 
-def install_hermes_plugin(plugins_dir: Path, adapter_dir: Path, *, auto_enable: bool = False) -> bool:
-    """Link adapters/hermes into ~/.hermes/plugins/tool-guard safely. Returns True if enabled."""
+def _is_macos_tcc_path(path: Path) -> bool:
+    """Return True if `path` is inside a macOS TCC-protected folder (Documents/Desktop/Downloads)."""
+    if sys.platform != "darwin":
+        return False
+    resolved = path.expanduser().resolve()
+    home = Path.home().resolve()
+    return any(resolved.is_relative_to(home / folder) for folder in ("Documents", "Desktop", "Downloads"))
+
+
+def _install_hermes_self_contained(target: Path, resolved_adapter: Path) -> None:
+    """Copy Hermes adapter + minimal stdlib guardian modules directly into ~/.hermes/plugins/tool-guard.
+
+    Avoids symlinking into ~/Documents (which macOS TCC blocks with EPERM for background Hermes agents).
+    """
+    if target.is_symlink():
+        target.unlink()
+    elif target.exists() and not (target / "plugin.yaml").is_file():
+        backup_path = target.parent / f"tool-guard.backup-{os.getpid()}"
+        shutil.move(str(target), str(backup_path))
+        print(f"Backup of previous Hermes plugin: {backup_path}")
+    target.mkdir(parents=True, exist_ok=True)
+    for fname in ("__init__.py", "plugin.yaml"):
+        src = resolved_adapter / fname
+        if src.is_file():
+            shutil.copy2(src, target / fname)
+    guardian_src = resolved_adapter.parents[1] / "guardian"
+    guardian_dst = target / "guardian"
+    guardian_dst.mkdir(parents=True, exist_ok=True)
+    for mod in ("__init__.py", "client.py", "protocol.py", "prompt_injection.py", "policy.py"):
+        src = guardian_src / mod
+        if src.is_file():
+            shutil.copy2(src, guardian_dst / mod)
+    print(f"Hermes plugin installed (self-contained copy, macOS TCC-safe): {target}")
+
+
+def install_hermes_plugin(
+    plugins_dir: Path,
+    adapter_dir: Path,
+    *,
+    auto_enable: bool = False,
+    copy_self_contained: bool | None = None,
+) -> bool:
+    """Install adapters/hermes into ~/.hermes/plugins/tool-guard safely. Returns True if enabled."""
     plugins_dir.mkdir(parents=True, exist_ok=True)
     target = plugins_dir / "tool-guard"
     resolved_adapter = adapter_dir.resolve()
+    use_copy = _is_macos_tcc_path(resolved_adapter) if copy_self_contained is None else bool(copy_self_contained)
 
-    if target.is_symlink():
+    if use_copy:
+        _install_hermes_self_contained(target, resolved_adapter)
+    elif target.is_symlink():
         if target.resolve() == resolved_adapter:
             print(f"Hermes plugin link already configured: {target} -> {resolved_adapter}")
         else:
