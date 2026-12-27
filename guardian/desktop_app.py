@@ -407,6 +407,25 @@ def run_desktop_app(port: int = DEFAULT_PORT, config_override: str | None = None
                 justify="left",
             ).pack(anchor="w", pady=2)
 
+        if not first_run:
+            opt_row = tk.Frame(h_box, bg=CARD)
+            opt_row.pack(fill="x", pady=(6, 0))
+            tk.Label(opt_row, text="Optional (install later if needed):", bg=CARD, fg=MUTED, font=("Sans", 8, "bold")).pack(side="left", padx=(0, 8))
+            for slug, label in (("openclaw", "OpenClaw"), ("hermes", "Hermes")):
+                ov = tk.BooleanVar(value=False)
+                hook_vars[slug] = ov
+                tk.Checkbutton(
+                    opt_row,
+                    text=label,
+                    variable=ov,
+                    bg=CARD,
+                    fg=MUTED,
+                    selectcolor="#ffffff",
+                    activebackground=CARD,
+                    activeforeground=TEXT,
+                    font=("Sans", 8),
+                ).pack(side="left", padx=(0, 8))
+
         # 3. Protection Preset
         p_box = tk.Frame(content, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
         p_box.pack(fill="x", padx=18, pady=(0, 10))

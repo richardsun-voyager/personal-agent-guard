@@ -264,7 +264,7 @@ def handler_for(guardian):
                         config_path=guardian.config.path,
                         project_id=project_id,
                     )
-                    if "deepseek-harness" in agents:
+                    if any(a in {"deepseek-harness", "openclaw", "hermes"} for a in agents):
                         guardian.reload_config()
                     return self.send(200, {"ok": True, "project_id": project_id, "hooks": repaired})
                 if self.path == "/v1/health/test":
@@ -306,7 +306,7 @@ def handler_for(guardian):
                                 config_path=guardian.config.path,
                                 project_id=project_id,
                             )
-                            if "deepseek-harness" in hook_list:
+                            if any(a in {"deepseek-harness", "openclaw", "hermes"} for a in hook_list):
                                 guardian.reload_config()
                         except Exception as exc:
                             hook_results = {"error": str(exc)}
@@ -372,8 +372,13 @@ def handler_for(guardian):
                     if not isinstance(period, (str, int, float)) or isinstance(period, bool):
                         raise ValueError("Invalid period")
                     client_filter = payload.get("client") or None
+                    observed_clients = {
+                        row["client"]
+                        for row in guardian.store.db.execute("SELECT DISTINCT client FROM instances")
+                    }
+                    known_clients = set(guardian.config.clients) | observed_clients
                     if client_filter is not None and (
-                        not isinstance(client_filter, str) or client_filter not in guardian.config.clients
+                        not isinstance(client_filter, str) or client_filter not in known_clients
                     ):
                         raise ValueError("Unknown client filter")
                     provider = str(payload.get("provider") or "ollama_cloud").strip().lower()
@@ -483,6 +488,10 @@ def main():
         print(f"Configuration valid. Credentials: {config.state_dir / 'tokens'}")
         return
     guardian = Guardian(config)
+    from .dsh_watcher import DshSessionWatcher
+
+    dsh_watcher = DshSessionWatcher(guardian)
+    dsh_watcher.start()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(guardian))
     print(f"Guardian dashboard: http://127.0.0.1:{server.server_port}", flush=True)
     print(f"Dashboard login token file: {config.state_dir / 'tokens' / 'dashboard'}", flush=True)
@@ -491,5 +500,6 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        dsh_watcher.stop()
         server.server_close()
         guardian.close()

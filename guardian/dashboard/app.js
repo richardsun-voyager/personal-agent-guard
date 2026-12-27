@@ -885,6 +885,7 @@ function renderHealthCheck(data) {
   const statusMeta = {
     verified: ["VERIFIED", "badge-allow"],
     installed: ["INSTALLED", "badge-neutral"],
+    observing_desktop: ["OBSERVING (DESKTOP)", "badge-neutral"],
     awaiting_tool_call: ["AWAITING TEST", "badge-review"],
     needs_trust: ["NEEDS /hooks TRUST", "badge-review"],
     stale_path: ["STALE PATH", "badge-block"],

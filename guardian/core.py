@@ -562,6 +562,255 @@ class Guardian:
             send_notification(notify_payload[0], notify_payload[1], urgency="critical")
         return {"ok": True}
 
+    def _shadow_capabilities(self):
+        return {
+            "can_block": False,
+            "reports_tool_outcomes": True,
+            "mode": "desktop-session-watcher",
+        }
+
+    def observe_shadow_event(
+        self,
+        client,
+        *,
+        instance_id,
+        session_id=None,
+        tool_call_id=None,
+        event_type="tool.completed",
+        fields=None,
+    ):
+        """Record an observe-only lifecycle or outcome event from a local desktop session watcher."""
+        payload = {
+            "schema_version": 1,
+            "event_id": uuid.uuid4().hex,
+            "instance_id": instance_id,
+            "session_id": session_id,
+            "tool_call_id": tool_call_id,
+            "event_type": event_type,
+            "capabilities": self._shadow_capabilities(),
+            "observed_only": True,
+            **(fields or {}),
+        }
+        with self.lock, self.store.db:
+            self.touch(client, payload)
+            self.store.event(client, payload, event_type)
+        return {"ok": True}
+
+    def observe_shadow_taint(self, client, *, instance_id, session_id, taint_signals, source="dsh-desktop"):
+        """Apply ephemeral PostToolUse prompt-injection/secret signals from an observed session."""
+        if not session_id or not isinstance(taint_signals, dict):
+            return {"ok": True, "changed": False}
+        notify_payload = None
+        with self.lock, self.store.db:
+            self.touch(client, {"instance_id": instance_id, "capabilities": self._shadow_capabilities()})
+            taint_state = normalize_taint_state(self.store.get_taint(client, instance_id, session_id))
+            outcome = apply_post_tool_signals(taint_state, taint_signals, native_tool_name=source)
+            if outcome["changed"]:
+                self.store.save_taint(client, instance_id, session_id, taint_state)
+            if outcome["newly_suspected"]:
+                signals_list = taint_state.get("injection_signals", [])
+                self.store.event(
+                    client,
+                    {
+                        "schema_version": 1,
+                        "instance_id": instance_id,
+                        "session_id": session_id,
+                        "event_type": "security.prompt_injection_detected",
+                        "native_tool_name": source,
+                        "injection_signals": signals_list,
+                        "observed_only": True,
+                    },
+                    "security.prompt_injection_detected",
+                )
+                notify_payload = (
+                    f"Prompt Injection Signal ({client})",
+                    signals_list[0] if signals_list else "Suspicious prompt-injection artifact detected in observed output",
+                )
+        if notify_payload is not None:
+            send_notification(notify_payload[0], notify_payload[1], urgency="critical")
+        return {"ok": True, "changed": bool(outcome["changed"])}
+
+    def observe_shadow_tool_call(
+        self,
+        client,
+        *,
+        instance_id,
+        session_id,
+        tool_call_id,
+        action,
+        source_label="DSH Desktop",
+    ):
+        """Shadow-evaluate an observed desktop tool call for audit & trajectory analysis.
+
+        Never creates pending live approvals or trips blocking circuit breakers.
+        """
+        payload = {
+            "schema_version": 1,
+            "request_id": f"shadow:{tool_call_id}",
+            "instance_id": instance_id,
+            "session_id": session_id,
+            "tool_call_id": tool_call_id,
+            "action": action,
+            "capabilities": self._shadow_capabilities(),
+            "observed_only": True,
+        }
+        with self.lock, self.store.db:
+            self.touch(client, payload)
+            cwd_raw = (action.get("arguments") or {}).get("cwd")
+            matched_project = None
+            resolved_cwd = None
+            if isinstance(cwd_raw, str) and cwd_raw.strip():
+                try:
+                    resolved_cwd = Path(cwd_raw).expanduser().resolve()
+                except OSError:
+                    resolved_cwd = None
+            if resolved_cwd is not None:
+                matches = [
+                    pid
+                    for pid, info in self.config.projects.items()
+                    if resolved_cwd.is_relative_to(Path(info["root"]).expanduser().resolve())
+                ]
+                if matches:
+                    matched_project = max(
+                        matches,
+                        key=lambda pid: len(Path(self.config.projects[pid]["root"]).expanduser().resolve().parts),
+                    )
+            if matched_project is None and resolved_cwd is None and len(self.config.projects) == 1:
+                matched_project = next(iter(self.config.projects))
+
+            if matched_project is None:
+                unprotected = str(resolved_cwd) if resolved_cwd is not None else str(cwd_raw or "")
+                result = {
+                    "decision": "block",
+                    "risk": "medium",
+                    "reason": (
+                        f"[Observed · {source_label}] Folder is not protected yet ({unprotected}); "
+                        "add it via 'Save & Protect Folder' in Guardian to track policy in that workspace"
+                    ),
+                    "decision_id": uuid.uuid4().hex,
+                    "policy_version": "shadow:unprotected",
+                    "matched_rules": ["shadow.observed", "workspace.unprotected_folder"],
+                    "project_id": "",
+                    "shadow_audit": True,
+                    "observed_only": True,
+                }
+                if unprotected:
+                    result["unprotected_cwd"] = unprotected
+                self.store.event(client, {**payload, "decision": result}, "guard.decided")
+                return result
+
+            profile = (self.config.clients.get(client) or {}).get("profile", "default")
+            if profile not in self.config.profiles:
+                profile = "default"
+            version = self.config.version(profile, matched_project)
+            policy = self.config.policy(profile)
+            engine = PolicyEngine(
+                self.config.projects[matched_project]["root"],
+                trusted_destinations=policy.get("trusted_destinations", []),
+                session_risk={},
+                approval_threshold=policy.get("approval_threshold", 4),
+                block_threshold=policy.get("block_threshold", 8),
+            )
+            if resolved_cwd is not None and resolved_cwd.is_relative_to(engine.WORKSPACE):
+                engine.BASE_CWD = resolved_cwd
+
+            tool = ACTION_TOOLS.get(action["kind"], "unknown")
+            result = engine.evaluate_tool_call({"tool_name": tool, "arguments": action.get("arguments") or {}})
+            rules = ["shadow.observed", f"baseline.{action['kind']}.{result['decision']}"]
+            canonical = {
+                "kind": action["kind"],
+                "arguments": action.get("arguments") or {},
+                "native_tool_name": action.get("native_tool_name"),
+            }
+            project_profile = self.config.projects[matched_project].get("profile")
+            extra_rules = self.config.policy(project_profile).get("rules", []) if project_profile else []
+            for rule in policy.get("rules", []) + extra_rules:
+                if rule.get("kind", action["kind"]) == action["kind"] and re.search(rule["pattern"], json.dumps(canonical, sort_keys=True)):
+                    rules.append(rule["id"])
+                    if result["decision"] != "block":
+                        result = {"decision": rule["effect"], "reason": f"Matched rule {rule['id']}", "risk": "high"}
+
+            sensitive_source = is_sensitive_read_decision(action, result)
+            static_result = analyze_action(action, workspace=engine.WORKSPACE, base_cwd=engine.BASE_CWD)
+            if static_result["findings"]:
+                for finding in static_result["findings"]:
+                    rules.append(f"static.{finding['id']}")
+                if result["decision"] == "allow" and static_result["max_severity"] == "critical":
+                    result = {
+                        "decision": "approval_required",
+                        "risk": "critical",
+                        "reason": f"Static capability analysis flagged critical signal: {static_result['badges'][0]}",
+                    }
+                elif result["decision"] == "approval_required":
+                    cur_rank = SEVERITY_ORDER.get(str(result.get("risk", "medium")), 1)
+                    if SEVERITY_ORDER.get(static_result["max_severity"], 0) > cur_rank:
+                        result["risk"] = static_result["max_severity"]
+
+            taint_state = (
+                normalize_taint_state(self.store.get_taint(client, instance_id, session_id))
+                if session_id
+                else None
+            )
+            taint_summary = None
+            if taint_state is not None:
+                destinations = engine.extract_destinations(action.get("arguments") or {})
+                if action["kind"] == "shell":
+                    cmd_text = str((action.get("arguments") or {}).get("command") or (action.get("arguments") or {}).get("cmd") or "")
+                    for tok in re.findall(r"https?://[^\s'\"<>]+", cmd_text):
+                        if tok not in destinations:
+                            destinations.append(tok)
+                result, taint_rules, taint_summary = evaluate_taint_escalation(
+                    taint_state, action, result, destinations=destinations
+                )
+                rules.extend(taint_rules)
+
+            result, preset_rules, preset_warnings, _ = apply_preset_and_scoped_grants(
+                preset=self.preset,
+                action=action,
+                result=result,
+                static_result=static_result,
+                taint_summary=taint_summary,
+                active_grants=[],
+                engine=engine,
+            )
+            rules.extend(preset_rules)
+
+            if taint_state is not None:
+                # Track data-flow taint for subsequent calls in the observed session (without tripping live breaker).
+                if action["kind"] not in taint_state["seen_kinds"]:
+                    taint_state["seen_kinds"].append(action["kind"])
+                untrusted_src = is_untrusted_source_action(action)
+                if untrusted_src:
+                    taint_state["untrusted_input"] = True
+                    if untrusted_src not in taint_state["untrusted_sources"]:
+                        taint_state["untrusted_sources"].append(untrusted_src)
+                if sensitive_source:
+                    taint_state["sensitive_data"] = True
+                    if sensitive_source not in taint_state["sensitive_sources"]:
+                        taint_state["sensitive_sources"].append(sensitive_source)
+                taint_state["updated"] = time.time()
+                self.store.save_taint(client, instance_id, session_id, taint_state)
+
+            final_result = {
+                **result,
+                "reason": f"[Observed · {source_label}] {result.get('reason', '')}",
+                "decision_id": uuid.uuid4().hex,
+                "policy_version": version,
+                "matched_rules": rules,
+                "project_id": matched_project,
+                "shadow_audit": True,
+                "observed_only": True,
+            }
+            if static_result["findings"]:
+                final_result["static_analysis"] = static_result
+            if taint_summary and (taint_summary.get("warnings") or taint_summary.get("flags")):
+                final_result["taint"] = taint_summary
+            if preset_warnings:
+                final_result["warnings"] = preset_warnings
+
+            self.store.event(client, {**payload, "decision": final_result}, "guard.decided")
+            return final_result
+
     def reset_session(self, client, instance_id, session_id):
         if not all(isinstance(v, str) and 1 <= len(v) <= 200 for v in (client, instance_id, session_id)):
             raise ValueError("client, instance_id, and session_id are required")
@@ -703,6 +952,10 @@ class Guardian:
                 "default_period": DEFAULT_PERIOD,
                 "api_key_configured": api_key.lower() not in PLACEHOLDER_API_KEYS,
             }
+            clients_list = list(self.config.clients)
+            for item in instances:
+                if item["client"] not in clients_list:
+                    clients_list.append(item["client"])
             return {
                 "ok": True,
                 "mode": self._effective_mode(),
@@ -711,7 +964,7 @@ class Guardian:
                 "presets": PRESET_METADATA,
                 "scoped_grants": self.store.active_grants(),
                 "health": check_protection_health(self.config, self.store),
-                "clients": list(self.config.clients),
+                "clients": clients_list,
                 "client_grants": {name: list(info.get("projects", [])) for name, info in self.config.clients.items()},
                 "instances": instances,
                 "approvals": approvals,

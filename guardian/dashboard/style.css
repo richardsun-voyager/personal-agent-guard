@@ -1482,6 +1482,14 @@ pre {
   flex-wrap: wrap;
 }
 
+.optional-agents {
+  margin-top: 2px;
+}
+
+.optional-agents-list {
+  margin-top: 6px;
+}
+
 .domain-chips {
   display: flex;
   flex-wrap: wrap;

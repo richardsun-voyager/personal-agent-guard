@@ -251,6 +251,18 @@ def check_protection_health(config: Any, store: Any) -> dict[str, Any]:
         elif row["kind"] in {"session.started", "session.ended"}:
             lifecycle_counts[row["client"]] = lifecycle_counts.get(row["client"], 0) + int(row["c"])
 
+    dsh_desktop_observing = False
+    for row in store.db.execute("SELECT capabilities FROM instances WHERE client='deepseek-harness'"):
+        try:
+            caps = json.loads(row["capabilities"])
+            if isinstance(caps, dict) and caps.get("mode") == "desktop-session-watcher":
+                dsh_desktop_observing = True
+                break
+        except Exception:
+            continue
+    if not dsh_desktop_observing and (Path.home() / ".dsh/sessions").is_dir():
+        dsh_desktop_observing = True
+
     projects_health: list[dict[str, Any]] = []
     overall_issues = 0
 
@@ -302,6 +314,18 @@ def check_protection_health(config: Any, store: Any) -> dict[str, Any]:
                         if agent_slug == "codex"
                         else "Hook installed. Restart the agent in this folder and run a command to verify."
                     )
+            elif agent_slug == "deepseek-harness" and dsh_desktop_observing:
+                status = "observing_desktop"
+                if seen_evals > 0:
+                    hint = (
+                        f"Observing DeepSeek Harness Desktop trajectories (~/.dsh/sessions; {seen_evals} tool calls audited) — "
+                        "shadow audit only (no live blocking)."
+                    )
+                else:
+                    hint = (
+                        "Watching DeepSeek Harness Desktop trajectories (~/.dsh/sessions) — "
+                        "shadow audit only (no live blocking); run a tool in DSH Desktop to populate."
+                    )
             else:
                 hint = "Not hooked in this folder yet."
 
@@ -318,7 +342,10 @@ def check_protection_health(config: Any, store: Any) -> dict[str, Any]:
                 "agent_installed": installed_agents.get(agent_slug, {}).get("installed", False),
             }
 
-        any_hooked = any(h["status"] in {"verified", "installed", "needs_trust", "awaiting_tool_call"} for h in hooks.values())
+        any_hooked = any(
+            h["status"] in {"verified", "installed", "needs_trust", "awaiting_tool_call", "observing_desktop"}
+            for h in hooks.values()
+        )
         projects_health.append(
             {
                 "project_id": proj_id,
@@ -379,6 +406,15 @@ def repair_project_hooks(
                         resolved_proj_id = proj_ids[0]
                 setup.write_dsh_env(resolved, resolved_proj_id, py_exec, state_dir)
                 results[agent] = "installed (.dsh-guardian.env)"
+            elif agent == "hermes":
+                if config_path is not None and Path(config_path).exists():
+                    setup.ensure_project_and_client(Path(config_path), [resolved], "hermes")
+                setup.install_hermes_plugin(Path.home() / ".hermes/plugins", ROOT / "adapters/hermes", auto_enable=False)
+                results[agent] = "client granted + plugin linked (run `hermes plugins enable tool-guard`)"
+            elif agent == "openclaw":
+                if config_path is not None and Path(config_path).exists():
+                    setup.ensure_project_and_client(Path(config_path), [resolved], "openclaw")
+                results[agent] = "client granted (link plugin via `openclaw plugins install --link ./adapters/openclaw`)"
             else:
                 results[agent] = "unsupported for automatic project hook repair"
         except Exception as exc:
