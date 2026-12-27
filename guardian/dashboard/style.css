@@ -656,6 +656,16 @@ input:focus, select:focus {
   border: 1px solid var(--border);
 }
 
+.client-row-clickable {
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.client-row-clickable:hover {
+  background: var(--bg-card-hover);
+  border-color: var(--cyan);
+}
+
 .client-name-wrap {
   display: flex;
   align-items: center;

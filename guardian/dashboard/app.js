@@ -12,6 +12,8 @@ let analysisModelTouched = false
 let analysisProviderTouched = false
 let lastAnalysisText = ""
 let toastTimer = null
+let agentFilteredEvents = { client: "", items: null }
+let agentEventsSeq = 0
 const expandedEvents = new Set()
 
 const node = (tag, text, className) => {
@@ -500,7 +502,15 @@ function renderClientBreakdown(data) {
     const dotClass = recent ? "dot-online" : instances.length ? "dot-stale" : "dot-offline"
     const metrics = byClient[client] || { total: 0, allow: 0, approval_required: 0, block: 0 }
 
-    const row = node("div", undefined, "client-row")
+    const row = node("div", undefined, "client-row client-row-clickable")
+    row.title = `Click to filter Live Activity Stream to ${client}`
+    row.addEventListener("click", () => {
+      const filterEl = el("filter")
+      if (!filterEl) return
+      filterEl.value = filterEl.value === client ? "" : client
+      loadAgentEvents(filterEl.value)
+      el("events")?.scrollIntoView({ behavior: "smooth", block: "nearest" })
+    })
     const left = node("div", undefined, "client-name-wrap")
     left.append(node("span", undefined, `status-dot ${dotClass}`), node("span", client, "client-name"))
 
@@ -651,12 +661,36 @@ function buildEventRow(event) {
   return row
 }
 
+async function loadAgentEvents(client) {
+  const seq = ++agentEventsSeq
+  if (!client) {
+    agentFilteredEvents = { client: "", items: null }
+    renderEvents()
+    return
+  }
+  renderEvents()
+  try {
+    const items = await api(`/v1/events?client=${encodeURIComponent(client)}&limit=200`)
+    if (seq !== agentEventsSeq) return
+    if (Array.isArray(items)) {
+      agentFilteredEvents = { client, items }
+      renderEvents()
+    }
+  } catch (error) {
+    if (seq === agentEventsSeq) showToast(error.message, true)
+  }
+}
+
 function renderEvents() {
   if (!snapshot) return
   const agentFilter = el("filter").value
   const q = searchQuery.trim().toLowerCase()
+  const sourceEvents =
+    agentFilter && agentFilteredEvents.client === agentFilter && Array.isArray(agentFilteredEvents.items)
+      ? agentFilteredEvents.items
+      : snapshot.events
 
-  const filtered = snapshot.events.filter((event) => {
+  const filtered = sourceEvents.filter((event) => {
     if (agentFilter && event.client !== agentFilter) return false
     const effect = event.body?.decision?.decision || ""
     if (activeDecision && effect !== activeDecision) return false
@@ -1211,6 +1245,10 @@ function render(data) {
   renderTelemetryChart(data)
   renderClientBreakdown(data)
   renderEvents()
+  const selectedAgent = el("filter")?.value || ""
+  if (selectedAgent) {
+    loadAgentEvents(selectedAgent)
+  }
   renderApprovals(data)
   renderAgentsAndPolicies(data)
   renderAnalysisStatus(data)
@@ -1435,7 +1473,7 @@ for (const pillBtn of document.querySelectorAll("#decision-filters .pill-btn")) 
   })
 }
 
-el("filter").addEventListener("change", renderEvents)
+el("filter").addEventListener("change", () => loadAgentEvents(el("filter").value))
 el("search").addEventListener("input", (event) => {
   searchQuery = event.target.value
   renderEvents()

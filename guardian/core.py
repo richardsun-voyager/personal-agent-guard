@@ -977,7 +977,7 @@ class Guardian:
                 "instances": instances,
                 "approvals": approvals,
                 "tainted_sessions": self.store.list_tainted_sessions(),
-                "events": self.store.events(),
+                "events": self.store.events(limit=200),
                 "stats": self.store.stats(),
                 "analysis": analysis_info,
                 "policies": {name: self.config.policy(name) for name in self.config.profiles},

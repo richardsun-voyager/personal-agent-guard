@@ -161,8 +161,14 @@ def handler_for(guardian):
                     return self.send(200, guardian.snapshot()["approvals"])
                 if parsed.path == "/v1/events":
                     query = parse_qs(parsed.query)
+                    client_q = query.get("client", [None])[0]
+                    raw_limit = query.get("limit", ["200"])[0]
+                    try:
+                        limit_q = int(raw_limit)
+                    except (TypeError, ValueError):
+                        limit_q = 200
                     with guardian.lock:
-                        return self.send(200, guardian.store.events(query.get("client", [None])[0]))
+                        return self.send(200, guardian.store.events(client_q, limit=limit_q))
                 if parsed.path == "/v1/stream":
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
