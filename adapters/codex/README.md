@@ -7,7 +7,7 @@ metadata. It does not collect tool outputs or private reasoning.
 
 ## Install
 
-From `agent_guardrail_personal`, with Python 3.11+ available:
+From the repository root, with Python 3.9+ available:
 
 ```bash
 bash install.sh --yes --project "/absolute/path/to/your/project" --codex
@@ -15,7 +15,7 @@ bash install.sh --yes --project "/absolute/path/to/your/project" --codex
 
 Use an existing project folder. Repeat `--project` for multiple folders. Add
 `--background` to install/start a user background service, or start Guardian with
-`./run-guardian.sh` if it is not already running. An existing local Guardian config
+`bash start.sh` if it is not already running. An existing local Guardian config
 is preserved; it must already grant the requested projects to the Codex client.
 
 The installer merges `.codex/hooks.json` into each selected project, preserving
@@ -61,10 +61,10 @@ tools, and special tool paths outside Codex's hook dispatch are not covered.
 `write_stdin` does not receive a fresh pre-tool evaluation for an already running
 command. Native deployment restrictions can also prevent project hooks loading.
 
-Custom DSH harnesses are separate runtimes. This repository has no DSH adapter;
-installing local Codex hooks does not intercept tools dispatched by such a
-harness. It must invoke a compatible adapter before execution and honor denials
-before its coverage can be claimed.
+Custom DSH harnesses are separate runtimes; installing local Codex hooks does
+not intercept tools dispatched by a DSH harness. Use the dedicated
+[DeepSeek Harness adapter](../deepseek-harness/README.md) instead and verify it
+honors denials before relying on coverage.
 
 ## Existing manual/plugin setups
 

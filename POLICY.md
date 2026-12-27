@@ -5,6 +5,26 @@ An ordinary local document is not a network transfer. Contact details, financial
 words, and names such as `notes.md` or `tokenizer.py` do not by themselves require
 approval. Trusted custom profile rules can impose additional restrictions.
 
+## Protection presets
+
+Guardian ships with three UI-selectable protection presets that layer over the
+baseline policy below. Presets **never** weaken deterministic hard blocks
+(workspace escapes, destructive commands, protected config tampering, or
+covert exfiltration):
+
+- **Everyday Dev (default)**: Auto-allows routine workspace file edits,
+  recognized dev/test/lint/doc commands, AST-verified local Python scripts
+  (zero network/subprocess/eval/secret signals), and GET-only HTTPS downloads
+  from `trusted_destinations`. Still requires explicit approval for credentials,
+  unknown sites, high/critical static code signals, or prompt-injection/taint.
+- **Balanced**: Follows the baseline policy table below — auto-allows safe
+  reads/searches/doc tools and GET-only HTTPS downloads from `trusted_destinations`,
+  while requiring approval for file edits, scripts, and unknown sites.
+- **Strict**: Maximum review — escalates `mkdir`, untrusted reads, and even
+  medium-severity static code signals for explicit human approval.
+
+## Baseline policy table (`Balanced` posture)
+
 | Action | Default decision |
 | --- | --- |
 | Read an ordinary document inside the granted project | Allow |
@@ -71,10 +91,15 @@ rules to require review of particular operations.
 
 ## Apply an update
 
-Restart your Guardian service after updating this checkout. For an installer-created
-Linux service, use `systemctl --user restart agent-guardian`. For macOS, use
-`launchctl kickstart -k "gui/$(id -u)/local.agent-guardian"`. For foreground use,
-stop the existing process and run `./run-guardian.sh` again.
+Restart your Guardian service after updating this checkout:
+
+```bash
+bash stop.sh && bash start.sh
+```
+
+For an installer-created Linux background service, use
+`systemctl --user restart agent-guardian`. For macOS, use
+`launchctl kickstart -k "gui/$(id -u)/local.agent-guardian"`.
 
 Policy changes create a new policy version; existing approvals and cached decisions
 from the previous version do not authorize the new version. No changes to your

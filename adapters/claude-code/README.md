@@ -11,7 +11,7 @@ that project's root in Guardian configuration. Existing settings must be preserv
 
 The default credential is `~/.local/state/agent-guardian/tokens/claude-code`.
 Shared `GUARDIAN_*` variables are documented in the root README. Run the hook with
-Python 3.11+; the checkout path is added automatically. For copied installations,
+Python 3.9+; the checkout path is added automatically. For copied installations,
 install this repository package in that interpreter's environment.
 
 | Guardian decision | Hook behavior |

@@ -8,7 +8,7 @@ been removed. Existing local logs are not imported automatically.
 1. Configure and start Guardian using the [root README](../../README.md).
 2. Ensure the `guardian` package is importable in Hermes's Python environment. From
    this checkout it is available directly; for a copied installation run
-   `python3 -m pip install -e /path/to/agent_guardrail` in Hermes's environment.
+   `python3 -m pip install -e /path/to/personal-agent-guard` in Hermes's environment.
 3. Install/link `adapters/hermes` using your Hermes plugin installation mechanism, or
    copy it into `~/.hermes/plugins/tool-guard` after installing the package.
 4. Enable it with `hermes plugins enable tool-guard` and restart Hermes.

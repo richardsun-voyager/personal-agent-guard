@@ -2,11 +2,12 @@
 
 Design invariant: "Quiet on routine work, loud on real risk, never override hard blocks."
 - Presets:
-  * everyday: Auto-allows routine code edits and recognized dev/test/lint commands inside
-    the granted project, while still stopping for secrets, network calls, high/critical
-    static AST findings, and prompt-injection/Lethal Trifecta taint.
-  * balanced (default): Standard Guardian posture — approves writes and scripts; allows
-    safe local reads and read-only git/search commands.
+  * everyday (default): Auto-allows routine code edits, recognized dev/test/lint/doc
+    commands, AST-verified local Python scripts, and trusted-domain GET downloads inside
+    the granted project, while still stopping for secrets, unknown network calls,
+    high/critical static AST findings, and prompt-injection/Lethal Trifecta taint.
+  * balanced: Extra review — approves writes and scripts; allows safe local reads,
+    read-only git/search/doc commands, and trusted-domain GET downloads.
   * strict: Maximum review — escalates medium static findings, mkdir, and untrusted reads.
 - Scoped Grants:
   * once: Single-use exact-argument approval (default).

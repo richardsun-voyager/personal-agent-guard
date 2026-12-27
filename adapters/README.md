@@ -38,5 +38,4 @@ policy profiles continue to use the same names.
 
 The JavaScript adapters must stay linked to this checkout to find the shared
 client. Copied Python installations need the Guardian package available in their
-interpreter's environment. Archived files in `backup/` retain their historical
-layout and are not active adapter installations.
+interpreter's environment.

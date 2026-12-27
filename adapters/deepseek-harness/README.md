@@ -6,7 +6,7 @@ whenever Guardian returns `block`, `approval_required`, or is unreachable.
 
 ## Easy setup
 
-From `agent_guardrail_personal`, run:
+From the repository root, run:
 
 ```bash
 bash setup/setup-deepseek-harness.sh
@@ -19,19 +19,13 @@ project grant to `config/guardian.local.toml`, generates its credential at
 
 ## Python integration (inside your DSH tool dispatcher)
 
-```python
-import sys
-sys.path.insert(0, "/path/to/agent_guardrail_personal")
-from adapters.deepseek_harness_hook import guard_tool_call  # or import guard_hook directly
-```
-
-Or load `adapters/deepseek-harness/guard_hook.py` directly:
+Load `adapters/deepseek-harness/guard_hook.py` directly:
 
 ```python
 import importlib.util
 
 spec = importlib.util.spec_from_file_location(
-    "dsh_guard", "/path/to/agent_guardrail_personal/adapters/deepseek-harness/guard_hook.py"
+    "dsh_guard", "/path/to/personal-agent-guard/adapters/deepseek-harness/guard_hook.py"
 )
 dsh_guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dsh_guard)

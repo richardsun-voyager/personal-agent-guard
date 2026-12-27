@@ -3,3 +3,6 @@ config/guardian.local.toml
 run-guardian.sh
 .venv/
 .env
+.ipynb_checkpoints/
+__pycache__/
+*.pyc

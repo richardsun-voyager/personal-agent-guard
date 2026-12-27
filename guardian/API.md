@@ -131,12 +131,9 @@ Use localhost origins. Cross-origin mutation requests are rejected. No CORS acce
 is granted. Do not expose this local service through a reverse proxy without
 additional authentication and deployment changes.
 
-## Legacy migration
+## Legacy compatibility
 
-The authenticated `POST /evaluate_tool_call` endpoint translates the previous
-`tool_name`/`arguments` payload to v1. It still uses the credential's client grants.
-Unauthenticated legacy calls are rejected. The historical Python script, now archived at
-`backup/before-tool-guard-service/tool_guard_service.py`, launches
-this same Guardian with the same config; it no longer starts an OpenClaw-specific
-policy server. Original regression cases now run directly against `PolicyEngine` in
-`tests/test_policy.py`; archived direct-import tests remain available for reference.
+The authenticated `POST /evaluate_tool_call` endpoint translates the legacy
+`tool_name`/`arguments` payload format to v1. It still enforces the credential's
+client grants, and unauthenticated calls are rejected. Core policy regression
+cases run directly against `PolicyEngine` in `tests/test_policy.py`.
