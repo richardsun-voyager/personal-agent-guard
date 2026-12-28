@@ -73,6 +73,30 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(json.loads(settings.read_text()), merged)
         self.assertEqual(len(list(settings.parent.glob("settings.json.backup-*"))), 1)
 
+    def test_merge_hooks_replaces_stale_guardian_matcher_without_duplicating(self):
+        settings = self.project / ".claude/settings.json"
+        settings.parent.mkdir()
+        stale = {
+            "hooks": {
+                "PreToolUse": [
+                    {"matcher": "Read", "hooks": [{"type": "command", "command": "other-user-hook"}]},
+                    {
+                        "matcher": "^(Bash|Read)$",
+                        "hooks": [{"type": "command", "command": "python3 /old/path/adapters/claude-code/guard_hook.py"}],
+                    },
+                ]
+            }
+        }
+        settings.write_text(json.dumps(stale))
+        python = self.base / "python"
+        installer.merge_claude(self.project, python, self.state)
+        merged = json.loads(settings.read_text())
+        pre_entries = merged["hooks"]["PreToolUse"]
+        self.assertEqual(len(pre_entries), 2)
+        self.assertEqual(pre_entries[0]["hooks"][0]["command"], "other-user-hook")
+        self.assertIn("NotebookEdit", pre_entries[1]["matcher"])
+        self.assertNotIn("/old/path/", pre_entries[1]["hooks"][0]["command"])
+
     def test_malformed_claude_settings_are_never_replaced(self):
         settings = self.project / ".claude/settings.json"
         settings.parent.mkdir()

@@ -97,7 +97,7 @@ def adapter_command(client, script, python, state_dir):
     ]) + " " + command
 
 
-def merge_hooks(path, template_path, command, label):
+def merge_hooks(path, template_path, command, label, marker=None):
     if path.is_symlink() or path.parent.is_symlink():
         raise ValueError(f"Refusing to modify symlinked {label} settings: {path}")
     current = json.loads(path.read_text()) if path.exists() else {}
@@ -110,6 +110,21 @@ def merge_hooks(path, template_path, command, label):
         target = hooks.setdefault(event, [])
         if not isinstance(target, list):
             raise ValueError(f"Expected hooks.{event} to be a list: {path}")
+        if marker:
+            # Replace any prior Guardian hook entries (e.g. older matcher regex or checkout path)
+            # while preserving all unrelated user hooks.
+            cleaned = []
+            for existing in target:
+                if not isinstance(existing, dict) or not isinstance(existing.get("hooks"), list):
+                    cleaned.append(existing)
+                    continue
+                kept_hooks = [
+                    h for h in existing["hooks"]
+                    if not (isinstance(h, dict) and isinstance(h.get("command"), str) and marker in h["command"])
+                ]
+                if kept_hooks:
+                    cleaned.append({**existing, "hooks": kept_hooks})
+            target[:] = cleaned
         for entry in entries:
             for hook in entry["hooks"]:
                 hook["command"] = command
@@ -123,13 +138,23 @@ def merge_hooks(path, template_path, command, label):
 
 
 def merge_claude(project, python, state_dir):
-    merge_hooks(project / ".claude/settings.json", "adapters/claude-code/settings.example.json",
-                adapter_command("claude-code", "adapters/claude-code/guard_hook.py", python, state_dir), "Claude Code")
+    merge_hooks(
+        project / ".claude/settings.json",
+        "adapters/claude-code/settings.example.json",
+        adapter_command("claude-code", "adapters/claude-code/guard_hook.py", python, state_dir),
+        "Claude Code",
+        marker="adapters/claude-code/guard_hook.py",
+    )
 
 
 def merge_codex(project, python, state_dir):
-    merge_hooks(project / ".codex/hooks.json", "adapters/codex/hooks/hooks.json",
-                adapter_command("codex", "adapters/codex/hooks/guard_hook.py", python, state_dir), "Codex")
+    merge_hooks(
+        project / ".codex/hooks.json",
+        "adapters/codex/hooks/hooks.json",
+        adapter_command("codex", "adapters/codex/hooks/guard_hook.py", python, state_dir),
+        "Codex",
+        marker="adapters/codex/hooks/guard_hook.py",
+    )
 
 
 def select_agents(args):
