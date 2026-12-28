@@ -9,7 +9,7 @@ def legacy_request(payload):
         "shell": {"exec", "bash", "shell", "run_command", "terminal"},
         "file.read": {"read", "read_file"},
         "file.write": {"write", "write_file", "edit", "apply_patch", "patch", "delete_file", "move_file", "rename_file"},
-        "network": {"web_fetch", "fetch", "http_request", "browser", "download"},
+        "network": {"web_fetch", "fetch", "http_request", "browser", "download", "web_search", "websearch"},
     }
     groups["file.search"] = {"search", "grep", "list", "ls", "glob"}
     kind = next((kind for kind, names in groups.items() if tool.lower() in names), "unknown")

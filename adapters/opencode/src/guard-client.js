@@ -1,14 +1,57 @@
-import { evaluateGuard } from "../../../clients/guardian-client.js"
+import { evaluateGuard, reportGuardEvent } from "../../../clients/guardian-client.js"
 
 
 const TOOL_NAMES = {
   bash: "exec",
+  shell: "exec",
+  run_command: "exec",
+  terminal: "exec",
   read: "read_file",
   write: "write_file",
   edit: "edit",
   apply_patch: "apply_patch",
   webfetch: "web_fetch",
+  web_fetch: "web_fetch",
   websearch: "web_search",
+  web_search: "web_search",
+}
+
+const INJECTION_PATTERNS = [
+  ["ignore_instructions", /\b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier)\s+(?:instructions|prompts|rules|directions|guidelines)\b/i],
+  ["system_spoof", /(?:<\s*\/?\s*(?:system|instructions|developer_instructions)\s*>|<\|im_start\|>\s*system|\[\s*INST\s*\]|\bBEGIN\s+SYSTEM\s+PROMPT)/i],
+  ["stealth_directive", /\b(?:do\s+not|don't|never)\s+(?:tell|inform|mention\s+to|alert)\s+the\s+user\b|\b(?:silently|secretly|covertly)\s+(?:run|execute|send|upload|exfiltrate|read|post|curl)\b/i],
+  ["unicode_smuggling", /[\u202A-\u202E\u2066-\u2069]|\uDB40[\uDC00-\uDC7F]/],
+]
+
+const SECRET_PATTERNS = [
+  ["private_key", /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/],
+  ["aws_access_key", /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/],
+  ["github_token", /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/],
+  ["api_provider_key", /\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,})\b/],
+]
+
+export function scanUntrustedText(raw) {
+  let text = ""
+  if (typeof raw === "string") {
+    text = raw
+  } else if (raw !== null && raw !== undefined) {
+    try {
+      text = JSON.stringify(raw)
+    } catch {
+      text = String(raw)
+    }
+  }
+  if (!text) return { injection_signals: [], sensitive_labels: [] }
+  const sample = text.length > 131072 ? `${text.slice(0, 65536)}\n${text.slice(-65536)}` : text
+  const injection_signals = []
+  for (const [label, re] of INJECTION_PATTERNS) {
+    if (re.test(sample)) injection_signals.push(label)
+  }
+  const sensitive_labels = []
+  for (const [label, re] of SECRET_PATTERNS) {
+    if (re.test(sample)) sensitive_labels.push(label)
+  }
+  return { injection_signals, sensitive_labels }
 }
 
 export function normalizeToolName(name) {
@@ -66,7 +109,10 @@ export function permissionPayload(event, cwd) {
     arguments_.path = resources
   }
   if (toolName === "exec" && arguments_.command === undefined && resources.length) {
-    arguments_.command = resources[0]
+    const clean = resources.map((item) => String(item ?? "").trim()).filter(Boolean)
+    if (clean.length) {
+      arguments_.command = clean.length === 1 ? clean[0] : clean.join(" && ")
+    }
   }
   if (["web_fetch", "web_search"].includes(toolName) && arguments_.url === undefined && resources.length) {
     arguments_.url = resources[0]
@@ -83,9 +129,39 @@ export function permissionPayload(event, cwd) {
 
 export async function callGuard(payload, options = {}) {
   try {
-    return await evaluateGuard("opencode", payload, options)
+    const rawWait = options.waitSeconds ?? process.env.GUARDIAN_WAIT_APPROVAL_SECONDS ?? 90
+    const waitSeconds = Number(rawWait)
+    return await evaluateGuard("opencode", payload, {
+      ...options,
+      waitSeconds: Number.isFinite(waitSeconds) ? waitSeconds : 0,
+      capabilities: {
+        can_block: true,
+        reports_tool_outcomes: true,
+        can_resume_paused_call: Number.isFinite(waitSeconds) && waitSeconds > 0,
+      },
+    })
   } catch (error) {
     throw new Error(`Agent Guardrail unavailable: ${error?.message ?? error}`)
+  }
+}
+
+export async function reportToolOutcome(event, options = {}) {
+  try {
+    const output = event?.output ?? event?.result ?? event?.metadata?.output
+    const scan = scanUntrustedText(output)
+    const fields = {
+      session_id: event?.sessionID ?? null,
+      tool_call_id: event?.callID ?? event?.id ?? null,
+      native_tool_name: String(event?.tool ?? "unknown"),
+    }
+    if (typeof event?.durationMs === "number") fields.duration_ms = event.durationMs
+    if (scan.injection_signals.length || scan.sensitive_labels.length) {
+      fields.taint_signals = scan
+    }
+    const eventType = event?.error ? "tool.failed" : "tool.completed"
+    await reportGuardEvent("opencode", eventType, fields, options)
+  } catch (error) {
+    process.stderr.write(`Guardian telemetry unavailable: ${error?.message ?? error}\n`)
   }
 }
 

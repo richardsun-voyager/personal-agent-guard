@@ -14,8 +14,10 @@ import subprocess
 import sys
 import time
 from urllib.error import URLError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 import webbrowser
+
+_LOOPBACK_OPENER = build_opener(ProxyHandler({}))
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -86,7 +88,7 @@ def guardian_python() -> Path:
 
 def health_info(port: int = DEFAULT_PORT, timeout: float = 1.5) -> dict | None:
     try:
-        with urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as resp:
+        with _LOOPBACK_OPENER.open(f"http://127.0.0.1:{port}/health", timeout=timeout) as resp:
             data = json.load(resp)
             if isinstance(data, dict) and data.get("ok"):
                 return data
@@ -184,7 +186,7 @@ def request_unlock_url(state_dir: Path, port: int = DEFAULT_PORT) -> str:
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
             method="POST",
         )
-        with urlopen(req, timeout=3) as resp:
+        with _LOOPBACK_OPENER.open(req, timeout=3) as resp:
             data = json.load(resp)
             if isinstance(data, dict) and isinstance(data.get("url"), str):
                 return data["url"]

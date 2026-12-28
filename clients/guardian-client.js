@@ -8,7 +8,7 @@ const groups = {
   "file.read": ["read", "read_file"],
   "file.search": ["search", "grep", "list", "ls", "glob"],
   "file.write": ["write", "write_file", "edit", "apply_patch", "patch", "delete_file", "move_file", "rename_file"],
-  network: ["web_fetch", "fetch", "http_request", "browser", "download"],
+  network: ["web_fetch", "fetch", "http_request", "browser", "download", "web_search", "websearch"],
 }
 
 export function actionFor(payload) {
@@ -56,7 +56,7 @@ export async function evaluateGuard(agent, payload, options = {}) {
     session_id: payload.session_id ?? null, tool_call_id: payload.tool_call_id ?? null,
     project_id: process.env.GUARDIAN_PROJECT_ID ?? payload.project_id,
     approval_id: process.env.GUARDIAN_APPROVAL_ID ?? payload.approval_id,
-    action, capabilities: { can_block: true, reports_tool_outcomes: false },
+    action, capabilities: options.capabilities ?? { can_block: true, reports_tool_outcomes: false },
   }
   const effectiveOptions = { ...options }
   if (Number.isFinite(waitSeconds) && waitSeconds > 0) {
@@ -67,4 +67,13 @@ export async function evaluateGuard(agent, payload, options = {}) {
   const result = await guardianPost(agent, "/v1/evaluate", body, effectiveOptions)
   if (!result || !["allow", "block", "approval_required"].includes(result.decision)) throw new Error("Invalid Guardian decision")
   return result
+}
+
+export async function reportGuardEvent(agent, eventType, fields = {}, options = {}) {
+  return guardianPost(
+    agent,
+    "/v1/events",
+    { event_id: randomUUID(), event_type: eventType, ...fields },
+    options,
+  )
 }

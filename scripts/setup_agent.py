@@ -367,6 +367,7 @@ def write_dsh_env(project: Path, project_id: str, python: Path, state_dir: Path)
         "# Personal AI Guardian helper environment for DeepSeek Harness (DSH).",
         "# Contains paths only (no secret token values).",
         "GUARDIAN_URL=http://127.0.0.1:8765",
+        "GUARDIAN_WAIT_APPROVAL_SECONDS=90",
         f"GUARDIAN_TOKEN_FILE={shlex.quote(str(token_path))}",
         f"GUARDIAN_PROJECT_ID={shlex.quote(project_id)}",
         f"GUARDIAN_DSH_PYTHON={shlex.quote(str(python))}",

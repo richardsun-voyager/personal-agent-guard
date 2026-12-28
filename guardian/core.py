@@ -280,7 +280,11 @@ class Guardian:
                 raise ValueError("cwd must be an absolute path inside the granted project")
             engine.BASE_CWD = Path(cwd).expanduser().resolve()
             # Unknown actions never inherit an allow by claiming a known tool name.
-            tool = ACTION_TOOLS.get(action["kind"], "unknown")
+            tool = (
+                "web_search"
+                if action["kind"] == "network" and str(action.get("native_tool_name") or "").lower() in {"web_search", "websearch"}
+                else ACTION_TOOLS.get(action["kind"], "unknown")
+            )
             # Evaluate without trajectory first so an approval never bypasses a current hard block.
             result = engine.evaluate_tool_call({"tool_name": tool, "arguments": action["arguments"]})
             rules = [f"baseline.{action['kind']}.{result['decision']}"]
@@ -714,7 +718,11 @@ class Guardian:
             if resolved_cwd is not None and resolved_cwd.is_relative_to(engine.WORKSPACE):
                 engine.BASE_CWD = resolved_cwd
 
-            tool = ACTION_TOOLS.get(action["kind"], "unknown")
+            tool = (
+                "web_search"
+                if action["kind"] == "network" and str(action.get("native_tool_name") or "").lower() in {"web_search", "websearch"}
+                else ACTION_TOOLS.get(action["kind"], "unknown")
+            )
             result = engine.evaluate_tool_call({"tool_name": tool, "arguments": action.get("arguments") or {}})
             rules = ["shadow.observed", f"baseline.{action['kind']}.{result['decision']}"]
             canonical = {

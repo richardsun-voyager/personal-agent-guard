@@ -938,11 +938,13 @@ function renderHealthCheck(data) {
   const statusMeta = {
     verified: ["VERIFIED", "badge-allow"],
     installed: ["INSTALLED", "badge-neutral"],
+    manual_setup: ["HELPER READY", "badge-review"],
     observing_desktop: ["OBSERVING (DESKTOP)", "badge-neutral"],
     awaiting_tool_call: ["AWAITING TEST", "badge-review"],
     needs_trust: ["NEEDS /hooks TRUST", "badge-review"],
     stale_path: ["STALE PATH", "badge-block"],
     missing_pre_tool_hook: ["BROKEN HOOK", "badge-block"],
+    missing_entrypoint: ["MISSING ENTRYPOINT", "badge-block"],
     malformed: ["MALFORMED", "badge-block"],
     missing_grant: ["NO GRANT", "badge-block"],
     folder_missing: ["MISSING FOLDER", "badge-block"],

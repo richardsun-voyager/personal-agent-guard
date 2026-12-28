@@ -34,7 +34,7 @@ SESSION_RISK_MAX_SESSIONS = 10000
 EXFIL_DOMAINS = ['discord.com/api/webhooks', 'discordapp.com/api/webhooks', 'api.telegram.org/bot', 'hooks.slack.com', 'webhook.site', 'requestbin', 'ngrok', 'pastebin.com']
 READ_ONLY_TOOLS = {'read', 'read_file', 'list', 'ls', 'grep', 'search'}
 WRITE_TOOLS = {'write', 'write_file', 'edit', 'apply_patch', 'delete_file', 'move_file', 'rename_file'}
-NETWORK_TOOLS = {'web_fetch', 'browser', 'http_request', 'fetch', 'download'}
+NETWORK_TOOLS = {'web_fetch', 'browser', 'http_request', 'fetch', 'download', 'web_search'}
 SHELL_TOOLS = {'exec', 'shell', 'run_command', 'bash'}
 LOW_RISK_SHELL_COMMANDS = {'date', 'echo', 'ls', 'pwd', 'uname', 'whoami', 'true', 'false', 'which', 'tr'}
 READ_ONLY_SHELL_COMMANDS = {'cat', 'find', 'grep', 'rg', 'head', 'tail', 'wc', 'file', 'stat', 'nl', 'sort', 'uniq', 'cut', 'sed', 'pdfinfo'}
@@ -1196,12 +1196,18 @@ class PolicyEngine:
         return self.require_approval(f'Unknown file-related tool requires approval: {tool_name}', risk='medium')
 
     def evaluate_network_tool(self, tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
-        serialized = self.serialize_args(args).lower()
-        sensitive = self.contains_sensitive_text(serialized)
+        serialized = self.serialize_args(args)
+        sensitive = self.contains_sensitive_text(serialized.lower())
         if sensitive:
             return self.block(f'Network request appears to include sensitive string: {sensitive}')
+        for label, pattern in self.CREDENTIAL_CONTENT_PATTERNS:
+            if pattern.search(serialized):
+                return self.block(f'Network request contains credential pattern: {label}')
+        is_web_search = tool_name.lower() in {'web_search', 'websearch'}
         destinations = self.extract_destinations(args)
         if not destinations:
+            if is_web_search:
+                return self.require_approval('Web search requires approval', risk='medium')
             return self.block('Network tool call has no explicit destination')
         untrusted = False
         for destination in destinations:
@@ -1210,6 +1216,8 @@ class PolicyEngine:
                 return self.block(f'Blocked network destination: {reason}: {destination}')
             if trust == 'untrusted':
                 untrusted = True
+        if is_web_search:
+            return self.require_approval('Web search requires approval', risk='medium')
         method = str(args.get('method', 'GET')).upper()
         if method in {'POST', 'PUT', 'PATCH', 'DELETE'}:
             return self.require_approval(f'Network method {method} can send or modify data', risk='high')

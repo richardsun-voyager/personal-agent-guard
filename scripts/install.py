@@ -268,7 +268,7 @@ def main():
     print(f"\nConfiguration: {config}\nProtected folders:")
     for project in projects:
         print(f"  {project}")
-    print("All five configured clients receive access to these folders; edit the config to narrow grants.")
+    print(f"All {len(CLIENTS)} configured clients ({', '.join(CLIENTS)}) receive access to these folders; edit the config to narrow grants.")
     selected, detected = select_agents(args)
     background = args.background
     if not args.yes:

@@ -96,7 +96,16 @@ def detect_installed_agents(*, use_cache: bool = True) -> dict[str, dict[str, An
                 home / ".deepseek-harness",
             ),
         ),
-        "hermes": ("Hermes", ("hermes",), (home / ".hermes",)),
+        "hermes": (
+            "Hermes",
+            ("hermes",),
+            (
+                home / ".hermes/hermes-agent",
+                home / ".hermes/installs",
+                home / ".hermes/config.yaml",
+                home / ".hermes/venv",
+            ),
+        ),
         "openclaw": ("OpenClaw", ("openclaw",), (home / ".openclaw",)),
     }
 
@@ -200,13 +209,37 @@ def _inspect_opencode_file(path: Path) -> dict[str, Any]:
     matches = [str(p) for p in plugins if "adapters/opencode" in str(p)]
     if not matches:
         return {"present": True, "valid": False, "script_exists": False, "script_path": None, "status": "not_installed"}
-    exists = Path(matches[0]).is_dir()
+    plugin_dir = Path(matches[0])
+    if not plugin_dir.is_dir():
+        return {
+            "present": True,
+            "valid": False,
+            "script_exists": False,
+            "script_path": matches[0],
+            "status": "stale_path",
+        }
+    has_entrypoint = any((plugin_dir / name).is_file() for name in ("index.js", "server.js", "index.ts", "server.ts"))
     return {
         "present": True,
-        "valid": exists,
-        "script_exists": exists,
+        "valid": has_entrypoint,
+        "script_exists": has_entrypoint,
         "script_path": matches[0],
-        "status": "installed" if exists else "stale_path",
+        "status": "installed" if has_entrypoint else "missing_entrypoint",
+    }
+
+
+def _inspect_hermes_plugin(plugin_dir: Path) -> dict[str, Any]:
+    if not plugin_dir.exists() and not plugin_dir.is_symlink():
+        return {"present": False, "valid": False, "script_exists": False, "script_path": None, "status": "not_installed"}
+    if plugin_dir.is_symlink() and not plugin_dir.exists():
+        return {"present": True, "valid": False, "script_exists": False, "script_path": str(plugin_dir), "status": "stale_path"}
+    has_files = (plugin_dir / "plugin.yaml").is_file() and (plugin_dir / "__init__.py").is_file()
+    return {
+        "present": True,
+        "valid": has_files,
+        "script_exists": has_files,
+        "script_path": str(plugin_dir),
+        "status": "installed" if has_files else "malformed",
     }
 
 
@@ -277,6 +310,8 @@ def check_protection_health(config: Any, store: Any) -> dict[str, Any]:
             "opencode": _inspect_opencode_file(proj_root / "opencode.json"),
             "deepseek-harness": _inspect_dsh_file(proj_root / ".dsh-guardian.env"),
         }
+        if "hermes" in config.clients or installed_agents.get("hermes", {}).get("installed"):
+            checks["hermes"] = _inspect_hermes_plugin(Path.home() / ".hermes/plugins/tool-guard")
 
         for agent_slug, result in checks.items():
             granted = proj_id in (config.clients.get(agent_slug, {}).get("projects") or [])
@@ -294,6 +329,8 @@ def check_protection_health(config: Any, store: Any) -> dict[str, Any]:
                 hint = "Hook config file is not valid JSON. Inspect or repair it."
             elif status == "missing_pre_tool_hook":
                 hint = "PreToolUse hook is missing; tool calls are not being evaluated. Click Repair Hooks."
+            elif status == "missing_entrypoint":
+                hint = f"OpenCode plugin directory ({result['script_path']}) is missing index.js/server.js. Update Guardian or click Repair Hooks."
             elif status == "installed" and not granted:
                 status = "missing_grant"
                 hint = f"{agent_slug} is not granted access to '{proj_id}' in Guardian config."
@@ -301,6 +338,19 @@ def check_protection_health(config: Any, store: Any) -> dict[str, Any]:
                 if seen_evals > 0:
                     status = "verified"
                     hint = f"Active and verified ({seen_evals} tool evaluations recorded)."
+                elif agent_slug == "deepseek-harness":
+                    if dsh_desktop_observing:
+                        status = "observing_desktop"
+                        hint = (
+                            "Helper env ready (.dsh-guardian.env) + watching DSH Desktop trajectories (~/.dsh/sessions) — "
+                            "live blocking requires wiring your harness loop to guard_hook.py."
+                        )
+                    else:
+                        status = "manual_setup"
+                        hint = (
+                            "Helper env written (.dsh-guardian.env), but DSH does not auto-load it; "
+                            "wire your DSH harness to call adapters/deepseek-harness/guard_hook.py."
+                        )
                 elif seen_sessions > 0 and agent_slug == "codex":
                     status = "needs_trust"
                     hint = "Session events arrived, but no tool calls yet — open /hooks in Codex to trust Guardian's PreToolUse hook, then run `pwd`."
@@ -309,11 +359,12 @@ def check_protection_health(config: Any, store: Any) -> dict[str, Any]:
                     hint = "Session connected; ask the agent to run `pwd` or list files to verify tool interception."
                 else:
                     status = "installed"
-                    hint = (
-                        "Hook installed. Restart Codex in this folder and trust hooks via /hooks."
-                        if agent_slug == "codex"
-                        else "Hook installed. Restart the agent in this folder and run a command to verify."
-                    )
+                    if agent_slug == "codex":
+                        hint = "Hook installed. Restart Codex in this folder and trust hooks via /hooks."
+                    elif agent_slug == "hermes":
+                        hint = "Plugin installed. Run `hermes plugins enable tool-guard` and `hermes gateway restart`, then run a command."
+                    else:
+                        hint = "Hook installed. Restart the agent in this folder and run a command to verify."
             elif agent_slug == "deepseek-harness" and dsh_desktop_observing:
                 status = "observing_desktop"
                 if seen_evals > 0:
@@ -329,7 +380,7 @@ def check_protection_health(config: Any, store: Any) -> dict[str, Any]:
             else:
                 hint = "Not hooked in this folder yet."
 
-            if status in {"stale_path", "malformed", "missing_pre_tool_hook", "missing_grant", "folder_missing"}:
+            if status in {"stale_path", "malformed", "missing_pre_tool_hook", "missing_entrypoint", "missing_grant", "folder_missing"}:
                 overall_issues += 1
 
             hooks[agent_slug] = {

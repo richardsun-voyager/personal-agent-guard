@@ -182,6 +182,7 @@ class EasySetupAndManagerTests(unittest.TestCase):
         env_path = self.setup_agent.write_dsh_env(self.project, "project_1", Path("/usr/bin/python3"), self.state)
         text = env_path.read_text()
         self.assertIn("GUARDIAN_URL=http://127.0.0.1:8765", text)
+        self.assertIn("GUARDIAN_WAIT_APPROVAL_SECONDS=90", text)
         self.assertIn("GUARDIAN_PROJECT_ID=project_1", text)
         self.assertIn("tokens/deepseek-harness", text)
         self.assertEqual(env_path.stat().st_mode & 0o777, 0o600)
@@ -286,6 +287,8 @@ class EasySetupAndManagerTests(unittest.TestCase):
         oc_bin.chmod(0o755)
         (fake_home / ".dsh").mkdir()
 
+        # Creating ~/.hermes/plugins/tool-guard alone must NOT falsely mark Hermes as installed.
+        (fake_home / ".hermes/plugins").mkdir(parents=True)
         with patch.object(Path, "home", return_value=fake_home), \
                 patch.object(health_check, "_extra_bin_dirs", return_value=(fake_home / ".opencode/bin", fake_home / ".local/bin")), \
                 patch.object(health_check.shutil, "which", return_value=None):

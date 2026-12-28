@@ -19,11 +19,12 @@ from pathlib import Path
 import sys
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PORT = 8765
+_LOOPBACK_OPENER = build_opener(ProxyHandler({}))
 
 
 def _load_script(name: str, rel: str):
@@ -43,7 +44,7 @@ def api_request(port: int, token: str, path: str, body: dict | None = None, time
         method = "POST"
     req = Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        with _LOOPBACK_OPENER.open(req, timeout=timeout) as resp:
             return json.load(resp)
     except HTTPError as exc:
         detail = ""

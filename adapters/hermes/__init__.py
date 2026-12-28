@@ -9,14 +9,14 @@ from typing import Any
 # Self-contained copies vendor `guardian/` inside this plugin folder (avoiding macOS TCC
 # errors when the checkout lives in ~/Documents). Linked checkouts import from parents[2].
 _HERE = Path(__file__).resolve().parent
-_GUARDIAN_IMPORT_ROOT = _HERE if (_HERE / "guardian").is_dir() else _HERE.parents[2]
+_GUARDIAN_IMPORT_ROOT = _HERE if (_HERE / "guardian").is_dir() else _HERE.parents[1]
 if str(_GUARDIAN_IMPORT_ROOT) not in sys.path:
     sys.path.insert(0, str(_GUARDIAN_IMPORT_ROOT))
 from guardian.client import evaluate, event
 from guardian.prompt_injection import scan_untrusted_text
 
 TOOL_NAMES = {
-    'terminal': 'exec', 'bash': 'exec', 'shell': 'exec', 'execute_code': 'exec',
+    'terminal': 'exec', 'bash': 'exec', 'shell': 'exec',
     'patch': 'apply_patch', 'write': 'write_file', 'read': 'read_file',
     'search_files': 'search', 'find_files': 'search', 'web_extract': 'web_fetch',
 }
@@ -67,13 +67,20 @@ def before_tool_call(tool_name: str, args: dict | None = None, task_id: str = ''
             arguments['cwd'] = cwd
         elif isinstance(arguments.get('cwd'), str) and _is_non_project_cwd(arguments['cwd']):
             arguments.pop('cwd', None)
+        # Bound live wait safely under Hermes's 30s default hook_callback_timeout.
+        wait_seconds = float(os.environ.get('GUARDIAN_WAIT_APPROVAL_SECONDS', '20') or 0)
         result = evaluate('hermes', {
             'tool_name': TOOL_NAMES.get(tool_name.lower(), tool_name),
             'native_tool_name': tool_name,
             'arguments': arguments,
             'session_id': kwargs.get('session_id') or task_id or None,
             'tool_call_id': kwargs.get('tool_call_id'),
-            'capabilities': {'can_block': True, 'reports_tool_outcomes': True, 'can_resume_paused_call': False},
+            'wait_seconds': wait_seconds,
+            'capabilities': {
+                'can_block': True,
+                'reports_tool_outcomes': True,
+                'can_resume_paused_call': wait_seconds > 0,
+            },
         })
         if result['decision'] == 'allow':
             return None

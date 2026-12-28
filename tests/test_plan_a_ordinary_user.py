@@ -11,7 +11,9 @@ import unittest
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
+
+urlopen = build_opener(ProxyHandler({})).open
 
 from guardian.client import post as client_post
 from guardian.config import Configuration
@@ -377,7 +379,7 @@ class PlanAOrdinaryUserTests(unittest.TestCase):
         self.assertIn("docs.python.org", self.guard.config.policy("default")["trusted_destinations"])
         health = check_protection_health(self.guard.config, self.guard.store)
         wiz_health = next(p for p in health["projects"] if p["root"] == str(wizard_dir.resolve()))
-        self.assertEqual(wiz_health["hooks"]["deepseek-harness"]["status"], "installed")
+        self.assertEqual(wiz_health["hooks"]["deepseek-harness"]["status"], "manual_setup")
         removed = remove_project_hooks(wizard_dir)
         self.assertTrue(removed["deepseek-harness"])
         self.assertFalse((wizard_dir / ".dsh-guardian.env").exists())

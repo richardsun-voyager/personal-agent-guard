@@ -11,12 +11,14 @@ Fails closed on any Guardian error, block, or unapproved approval_required verdi
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from guardian.client import evaluate as guardian_evaluate, event as guardian_event
+from guardian.prompt_injection import scan_untrusted_text
 
 
 TOOL_NAMES = {
@@ -57,6 +59,7 @@ def normalize_call(
     args = dict(arguments) if isinstance(arguments, dict) else {"input": arguments}
     if cwd and "cwd" not in args:
         args["cwd"] = cwd
+    wait_enabled = float(os.environ.get("GUARDIAN_WAIT_APPROVAL_SECONDS", "0") or 0) > 0
     return {
         "tool_name": TOOL_NAMES.get(raw_name.lower(), raw_name),
         "native_tool_name": raw_name,
@@ -68,7 +71,7 @@ def normalize_call(
         "capabilities": {
             "can_block": True,
             "reports_tool_outcomes": True,
-            "can_resume_paused_call": False,
+            "can_resume_paused_call": wait_enabled,
         },
     }
 
@@ -130,9 +133,18 @@ def report_outcome(
     session_id: str | None = None,
     tool_call_id: str | None = None,
     duration_ms: float | None = None,
+    result: Any = None,
 ) -> None:
-    """Optionally report tool completion/failure metadata (never sends tool output)."""
+    """Report tool completion/failure metadata + ephemeral taint signals (never sends raw output)."""
     try:
+        extra: dict[str, Any] = {}
+        if result is not None:
+            scan = scan_untrusted_text(result)
+            if scan.get("injection_suspected") or scan.get("sensitive_detected"):
+                extra["taint_signals"] = {
+                    "injection_signals": scan.get("injection_signals", []),
+                    "sensitive_labels": scan.get("sensitive_labels", []),
+                }
         guardian_event(
             "deepseek-harness",
             "tool.failed" if failed else "tool.completed",
@@ -140,6 +152,7 @@ def report_outcome(
             tool_call_id=tool_call_id,
             native_tool_name=tool_name,
             duration_ms=duration_ms,
+            **extra,
         )
     except Exception as exc:
         print(f"Guardian telemetry unavailable: {exc}", file=sys.stderr)
@@ -150,6 +163,28 @@ def main() -> int:
         raw = json.load(sys.stdin)
         if not isinstance(raw, dict):
             raise ValueError("Hook input must be a JSON object")
+        event_type = raw.get("event_type") or raw.get("hook_event_name")
+        if event_type in {"tool.completed", "tool.failed", "PostToolUse", "PostToolUseFailure"}:
+            report_outcome(
+                str(raw.get("tool_name") or raw.get("name") or "unknown"),
+                failed=event_type in {"tool.failed", "PostToolUseFailure"} or bool(raw.get("failed")),
+                session_id=raw.get("session_id"),
+                tool_call_id=raw.get("tool_call_id") or raw.get("tool_use_id"),
+                duration_ms=raw.get("duration_ms"),
+                result=raw.get("tool_response") if "tool_response" in raw else raw.get("result"),
+            )
+            json.dump({"ok": True, "event_type": event_type}, sys.stdout)
+            sys.stdout.write("\n")
+            return 0
+        if event_type in {"session.started", "session.ended", "SessionStart", "SessionEnd"}:
+            mapped = "session.started" if event_type in {"session.started", "SessionStart"} else "session.ended"
+            try:
+                guardian_event("deepseek-harness", mapped, session_id=raw.get("session_id"))
+            except Exception as exc:
+                print(f"Guardian telemetry unavailable: {exc}", file=sys.stderr)
+            json.dump({"ok": True, "event_type": mapped}, sys.stdout)
+            sys.stdout.write("\n")
+            return 0
         args = raw.get("arguments") if "arguments" in raw else raw.get("tool_input", {})
         verdict = guard_tool_call(
             str(raw.get("tool_name") or raw.get("name") or ""),

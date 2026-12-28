@@ -6,10 +6,13 @@ from pathlib import Path
 import socket
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 import uuid
 
 from .protocol import legacy_request
+
+# Never route local loopback requests through system HTTP_PROXY / http_proxy.
+_LOOPBACK_OPENER = build_opener(ProxyHandler({}))
 
 
 def settings(agent):
@@ -29,7 +32,7 @@ def post(agent, path, payload, *, timeout_seconds=None):
                       headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"}, method="POST")
     timeout = float(timeout_seconds) if timeout_seconds is not None else float(os.environ.get("GUARDIAN_TIMEOUT_SECONDS", "5"))
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with _LOOPBACK_OPENER.open(request, timeout=timeout) as response:
             return json.load(response)
     except HTTPError:
         raise
@@ -51,7 +54,9 @@ def evaluate(agent, payload):
     request["project_id"] = os.environ.get("GUARDIAN_PROJECT_ID") or request.get("project_id")
     request["approval_id"] = os.environ.get("GUARDIAN_APPROVAL_ID") or request.get("approval_id")
     request["capabilities"] = payload.get("capabilities", {"can_block": True, "reports_tool_outcomes": False})
-    wait_seconds = float(os.environ.get("GUARDIAN_WAIT_APPROVAL_SECONDS", "0") or 0)
+    env_wait = os.environ.get("GUARDIAN_WAIT_APPROVAL_SECONDS")
+    raw_wait = env_wait if env_wait not in (None, "") else payload.get("wait_seconds", 0)
+    wait_seconds = float(raw_wait or 0)
     if wait_seconds > 0:
         request["wait_seconds"] = wait_seconds
     base_timeout = float(os.environ.get("GUARDIAN_TIMEOUT_SECONDS", "5"))

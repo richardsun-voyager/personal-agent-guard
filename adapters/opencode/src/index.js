@@ -3,6 +3,7 @@ import {
   applyPermissionDecision,
   callGuard,
   permissionPayload,
+  reportToolOutcome,
   toolPayload,
   enforceExecutionDecision,
 } from "./guard-client.js"
@@ -12,11 +13,11 @@ export default Plugin.define({
   async setup(ctx) {
     const cwd = ctx.location.directory
 
-    // This is the three-state integration. OpenCode invokes it after its own
-    // configured rules and before an action or approval prompt is published.
+    // Three-state pre-permission check (non-blocking so single-use approvals are
+    // consumed at the execution boundary below, not burned prematurely here).
     await ctx.permission.hook("evaluate", async (event) => {
       try {
-        const decision = await callGuard(permissionPayload(event, cwd))
+        const decision = await callGuard(permissionPayload(event, cwd), { waitSeconds: 0 })
         applyPermissionDecision(event, decision)
       } catch (error) {
         event.effect = "deny"
@@ -24,9 +25,8 @@ export default Plugin.define({
       }
     })
 
-    // Re-check the complete structured tool input at the execution boundary.
-    // Only an allow verdict authorizes execution. Approval discovered here
-    // blocks this invocation until an exact approved retry is submitted.
+    // Re-check the complete structured tool input at the execution boundary,
+    // pausing up to GUARDIAN_WAIT_APPROVAL_SECONDS (default 90s) for live approval.
     await ctx.tool.hook("execute.before", async (event) => {
       let decision
       try {
@@ -36,5 +36,14 @@ export default Plugin.define({
       }
       enforceExecutionDecision(decision)
     })
+
+    // Ephemeral PostToolUse telemetry and prompt-injection/secret taint scanning.
+    try {
+      await ctx.tool.hook("execute.after", async (event) => {
+        await reportToolOutcome(event)
+      })
+    } catch {
+      // Older OpenCode runtimes without execute.after still enforce execute.before.
+    }
   },
 })

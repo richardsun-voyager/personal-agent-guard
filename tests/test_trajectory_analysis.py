@@ -215,7 +215,8 @@ class TrajectoryAnalysisTests(unittest.TestCase):
             from http.server import ThreadingHTTPServer
             import threading
             from urllib.error import HTTPError
-            from urllib.request import Request, urlopen
+            from urllib.request import ProxyHandler, Request, build_opener
+            urlopen = build_opener(ProxyHandler({})).open
             from guardian.config import Configuration
             from guardian.core import Guardian
             from guardian.server import handler_for

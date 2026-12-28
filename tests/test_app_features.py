@@ -11,7 +11,9 @@ import time
 import unittest
 from http.server import ThreadingHTTPServer
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+urlopen = build_opener(ProxyHandler({})).open
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -143,7 +145,7 @@ class AppFeaturesTests(unittest.TestCase):
         self.assertTrue(ticket_res["ok"])
         unlock_url = ticket_res["url"]
 
-        opener = build_opener(NoRedirect())
+        opener = build_opener(ProxyHandler({}), NoRedirect())
         with self.assertRaises(HTTPError) as redir:
             opener.open(unlock_url, timeout=5)
         self.assertEqual(redir.exception.code, 302)
