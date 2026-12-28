@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Any, Callable
 
@@ -44,6 +45,7 @@ def normalize_event(event: dict[str, Any]) -> dict[str, Any]:
             arguments["path"] = paths
     if event.get("cwd") and "cwd" not in arguments:
         arguments["cwd"] = event["cwd"]
+    wait_enabled = float(os.environ.get("GUARDIAN_WAIT_APPROVAL_SECONDS", "0") or 0) > 0
     return {
         "tool_name": TOOL_NAMES.get(tool_name, tool_name),
         "native_tool_name": tool_name,
@@ -51,6 +53,11 @@ def normalize_event(event: dict[str, Any]) -> dict[str, Any]:
         "session_id": event.get("session_id"),
         "source": "codex",
         "tool_call_id": event.get("tool_use_id"),
+        "capabilities": {
+            "can_block": True,
+            "reports_tool_outcomes": True,
+            "can_resume_paused_call": wait_enabled,
+        },
     }
 
 

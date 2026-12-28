@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Any, Callable
 
@@ -19,8 +20,11 @@ TOOL_NAMES = {
     "Read": "read_file",
     "Write": "write_file",
     "Edit": "edit",
+    "MultiEdit": "edit",
+    "NotebookEdit": "edit",
     "Glob": "search",
     "Grep": "grep",
+    "LS": "ls",
     "WebFetch": "web_fetch",
     "WebSearch": "web_search",
 }
@@ -46,8 +50,11 @@ def normalize_event(event: dict[str, Any]) -> dict[str, Any]:
         paths = patch_paths(arguments.get("command") or arguments.get("patchText"))
         if paths:
             arguments["path"] = paths
+    if tool_name == "NotebookEdit" and "path" not in arguments and isinstance(arguments.get("notebook_path"), str):
+        arguments["path"] = arguments["notebook_path"]
     if event.get("cwd") and "cwd" not in arguments:
         arguments["cwd"] = event["cwd"]
+    wait_enabled = float(os.environ.get("GUARDIAN_WAIT_APPROVAL_SECONDS", "0") or 0) > 0
     return {
         "tool_name": TOOL_NAMES.get(tool_name, tool_name),
         "native_tool_name": tool_name,
@@ -55,6 +62,11 @@ def normalize_event(event: dict[str, Any]) -> dict[str, Any]:
         "session_id": event.get("session_id"),
         "source": "claude-code",
         "tool_call_id": event.get("tool_use_id"),
+        "capabilities": {
+            "can_block": True,
+            "reports_tool_outcomes": True,
+            "can_resume_paused_call": wait_enabled,
+        },
     }
 
 
@@ -62,12 +74,16 @@ def call_guard(payload: dict[str, Any]) -> dict[str, Any]:
     return guardian_evaluate("claude-code", payload)
 
 
-def hook_output(decision: dict[str, Any]) -> dict[str, Any] | None:
+def hook_output(decision: dict[str, Any], *, deny_on_approval: bool | None = None) -> dict[str, Any] | None:
     effect = decision.get("decision")
     if effect == "allow":
         # Staying silent keeps Claude Code's normal permission flow intact.
         return None
-    permission = "ask" if effect == "approval_required" else "deny"
+    if deny_on_approval is None:
+        # When live wait-for-approval is enabled (e.g. GUARDIAN_WAIT_APPROVAL_SECONDS=90) and
+        # still expires unapproved, fail closed with "deny" so native prompts cannot bypass Guardian.
+        deny_on_approval = float(os.environ.get("GUARDIAN_WAIT_APPROVAL_SECONDS", "0") or 0) > 0
+    permission = "deny" if (effect != "approval_required" or deny_on_approval) else "ask"
     reason = str(decision.get("reason") or "Blocked by Agent Guardrail")
     if effect == "approval_required" and decision.get("approval_id"):
         reason = f"{reason} (approval ID: {decision['approval_id']})"

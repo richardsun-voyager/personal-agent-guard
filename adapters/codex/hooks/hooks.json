@@ -22,6 +22,9 @@
     ],
     "PostToolUse": [
       {"matcher": "^(Bash|apply_patch|mcp__.*)$", "hooks": [{"type": "command", "command": "python3 \"${PLUGIN_ROOT}/hooks/guard_hook.py\"", "timeout": 10}]}
+    ],
+    "PostToolUseFailure": [
+      {"matcher": "^(Bash|apply_patch|mcp__.*)$", "hooks": [{"type": "command", "command": "python3 \"${PLUGIN_ROOT}/hooks/guard_hook.py\"", "timeout": 10}]}
     ]
   }
 }

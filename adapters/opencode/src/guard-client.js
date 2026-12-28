@@ -145,6 +145,91 @@ export async function callGuard(payload, options = {}) {
   }
 }
 
+export function createApprovalTracker({ ttlMs = 60000, maxEntries = 256 } = {}) {
+  const byCallId = new Map()
+  const bySignature = new Map()
+
+  const prune = (now) => {
+    for (const [k, exp] of byCallId.entries()) {
+      if (exp <= now) byCallId.delete(k)
+    }
+    for (const [k, exp] of bySignature.entries()) {
+      if (exp <= now) bySignature.delete(k)
+    }
+    while (byCallId.size > maxEntries) byCallId.delete(byCallId.keys().next().value)
+    while (bySignature.size > maxEntries) bySignature.delete(bySignature.keys().next().value)
+  }
+
+  const signatureKey = (sessionId, toolName, target) =>
+    `${sessionId ?? ""}:${toolName ?? ""}:${String(target ?? "")}`
+
+  const extractTarget = (payload) => {
+    const args = payload?.arguments ?? {}
+    if (typeof args.command === "string" && args.command) return args.command
+    if (Array.isArray(args.path) && args.path.length) return args.path.join("|")
+    if (typeof args.path === "string" && args.path) return args.path
+    if (typeof args.filePath === "string" && args.filePath) return args.filePath
+    if (typeof args.url === "string" && args.url) return args.url
+    return ""
+  }
+
+  return {
+    recordAllow(event, payload) {
+      const now = Date.now()
+      prune(now)
+      const expiresAt = now + ttlMs
+      const callId = payload?.tool_call_id ?? event?.callID ?? event?.id
+      const sessionId = payload?.session_id ?? event?.sessionID ?? ""
+      if (callId) {
+        byCallId.set(`${sessionId}:${callId}`, expiresAt)
+      }
+      const target = extractTarget(payload)
+      if (target) {
+        // Short single-use fallback when OpenCode omits or rewrites callID in permission.evaluate.
+        bySignature.set(signatureKey(sessionId, payload?.tool_name, target), now + Math.min(ttlMs, 15000))
+      }
+    },
+    consumeAllow(event, permPayload) {
+      const now = Date.now()
+      prune(now)
+      const sessionId = permPayload?.session_id ?? event?.sessionID ?? ""
+      const callId = permPayload?.tool_call_id ?? event?.source?.id ?? event?.callID
+      const target = extractTarget(permPayload)
+      const sigKey = target ? signatureKey(sessionId, permPayload?.tool_name, target) : null
+      if (callId) {
+        const key = `${sessionId}:${callId}`
+        const exp = byCallId.get(key)
+        if (exp && exp > now) {
+          byCallId.delete(key)
+          if (sigKey) bySignature.delete(sigKey)
+          return true
+        }
+      }
+      if (sigKey) {
+        const exp = bySignature.get(sigKey)
+        if (exp && exp > now) {
+          bySignature.delete(sigKey)
+          return true
+        }
+      }
+      return false
+    },
+  }
+}
+
+export async function reportSessionStarted(sessionId, options = {}) {
+  try {
+    await reportGuardEvent(
+      "opencode",
+      "session.started",
+      { session_id: sessionId ?? null },
+      options,
+    )
+  } catch (error) {
+    process.stderr.write(`Guardian telemetry unavailable: ${error?.message ?? error}\n`)
+  }
+}
+
 export async function reportToolOutcome(event, options = {}) {
   try {
     const output = event?.output ?? event?.result ?? event?.metadata?.output

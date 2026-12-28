@@ -66,16 +66,13 @@ not intercept tools dispatched by a DSH harness. Use the dedicated
 [DeepSeek Harness adapter](../deepseek-harness/README.md) instead and verify it
 honors denials before relying on coverage.
 
-## Existing manual/plugin setups
-
-The checked-in `hooks/hooks.json` can still be bundled with a supported plugin.
-Its `${PLUGIN_ROOT}` paths are for plugin loading; the installer replaces them
-with absolute commands for project loading. Review old Guardian registrations
-before combining them with this setup: Codex combines hooks across sources.
+## Credential & verification
 
 Default credential: `~/.local/state/agent-guardian/tokens/codex`. Installer-created
-commands explicitly select the configured state directory's Codex token. Shared
-`GUARDIAN_*` settings are documented in the [root README](../../README.md).
+commands explicitly select the configured state directory's Codex token and register
+`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SessionStart`, and `SessionEnd`
+in `.codex/hooks.json`. Shared `GUARDIAN_*` settings are documented in the
+[root README](../../README.md).
 
 ```bash
 python3 -m unittest discover -s adapters/codex -p test_guard_hook.py -v

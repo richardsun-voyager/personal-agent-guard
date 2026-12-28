@@ -287,6 +287,13 @@ class Guardian:
             )
             # Evaluate without trajectory first so an approval never bypasses a current hard block.
             result = engine.evaluate_tool_call({"tool_name": tool, "arguments": action["arguments"]})
+            if (
+                tool == "unknown"
+                and result.get("reason") == "Unknown tool requires approval: unknown"
+                and isinstance(action.get("native_tool_name"), str)
+                and action["native_tool_name"].strip()
+            ):
+                result["reason"] = f"Unknown tool requires approval: {action['native_tool_name'].strip()}"
             rules = [f"baseline.{action['kind']}.{result['decision']}"]
             if self.mode == "read_only":
                 reason_l = str(result.get("reason") or "").lower()
@@ -724,6 +731,13 @@ class Guardian:
                 else ACTION_TOOLS.get(action["kind"], "unknown")
             )
             result = engine.evaluate_tool_call({"tool_name": tool, "arguments": action.get("arguments") or {}})
+            if (
+                tool == "unknown"
+                and result.get("reason") == "Unknown tool requires approval: unknown"
+                and isinstance(action.get("native_tool_name"), str)
+                and action["native_tool_name"].strip()
+            ):
+                result["reason"] = f"Unknown tool requires approval: {action['native_tool_name'].strip()}"
             rules = ["shadow.observed", f"baseline.{action['kind']}.{result['decision']}"]
             canonical = {
                 "kind": action["kind"],

@@ -94,7 +94,7 @@ class InstallerTests(unittest.TestCase):
         installer.merge_codex(self.project, python, self.state)
         merged = json.loads(settings.read_text())
         self.assertEqual(merged["hooks"]["PreToolUse"][0], original["hooks"]["PreToolUse"][0])
-        self.assertEqual(set(merged["hooks"]), {"PreToolUse", "PostToolUse", "SessionStart", "SessionEnd"})
+        self.assertEqual(set(merged["hooks"]), {"PreToolUse", "PostToolUse", "PostToolUseFailure", "SessionStart", "SessionEnd"})
         command = merged["hooks"]["PreToolUse"][1]["hooks"][0]["command"]
         self.assertIn(str(python), shlex.split(command))
         self.assertIn(f"GUARDIAN_TOKEN_FILE={self.state}/tokens/codex", shlex.split(command))

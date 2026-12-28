@@ -827,6 +827,17 @@ def analyze_action(
         command = str(args.get("command") or args.get("cmd") or args.get("input") or "")
         if command.strip():
             findings.extend(_analyze_shell_command(command, workspace=ws, base_cwd=cwd))
+    else:
+        code_arg = args.get("code")
+        if isinstance(code_arg, str) and code_arg.strip():
+            lang = str(args.get("language") or args.get("lang") or "python").strip().lower()
+            if lang in {"js", "javascript", "ts", "typescript", "node"}:
+                findings.extend(analyze_js_source(code_arg))
+            elif lang in {"sh", "bash", "zsh", "shell"}:
+                findings.extend(analyze_shell_source(code_arg))
+            else:
+                findings.extend(analyze_python_source(code_arg))
+            findings.extend(analyze_hardcoded_secrets(code_arg))
 
     deduped = _dedupe_findings(findings)
     if not deduped:

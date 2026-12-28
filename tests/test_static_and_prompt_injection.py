@@ -79,6 +79,16 @@ requests.get("https://example.com", verify=False)
         self.assertIn("unsafe_deserialize", deser_ids)
         self.assertIn("tls_disabled", deser_ids)
 
+        exec_code_res = analyze_action(
+            {
+                "kind": "unknown",
+                "native_tool_name": "execute_code",
+                "arguments": {"code": exfil_script},
+            }
+        )
+        self.assertEqual(exec_code_res["max_severity"], "critical")
+        self.assertIn("exfil_combo", {f["id"] for f in exec_code_res["findings"]})
+
         safe_yaml = "import yaml\nyaml.load('a: 1', Loader=yaml.SafeLoader)\n"
         self.assertNotIn("unsafe_deserialize", {f["id"] for f in analyze_python_source(safe_yaml, "safe.py")})
 
