@@ -38,6 +38,22 @@ class AdapterTests(unittest.TestCase):
             self.assertNotIn("secret result", str(event.call_args))
             self.assertEqual(event.call_args.args[1], "tool.completed")
 
+    def test_hermes_gateway_home_cwd_does_not_poison_project_resolution(self):
+        adapter = load("hermes_guard_cwd", "adapters/hermes/__init__.py")
+        home_str = str(Path.home().resolve())
+        proj_file = str(Path.home().resolve() / "guardian-workspace" / "notes.md")
+        with patch.object(adapter.os, "getcwd", return_value=home_str), \
+                patch.object(adapter, "evaluate", return_value={"decision": "allow"}) as evaluate:
+            # Absolute path inside a workspace infers that workspace dir, not $HOME.
+            self.assertIsNone(adapter.before_tool_call("read_file", {"path": proj_file}, task_id="t1"))
+            args1 = evaluate.call_args.args[1]["arguments"]
+            self.assertEqual(args1["cwd"], str(Path.home().resolve() / "guardian-workspace"))
+
+            # Without an absolute path, omits $HOME instead of passing gateway daemon's $HOME.
+            self.assertIsNone(adapter.before_tool_call("terminal", {"command": "pwd"}, task_id="t2"))
+            args2 = evaluate.call_args.args[1]["arguments"]
+            self.assertNotIn("cwd", args2)
+
     def test_python_hook_errors_emit_native_deny(self):
         for name, path in [("claude_hook", "adapters/claude-code/guard_hook.py"), ("codex_hook", "adapters/codex/hooks/guard_hook.py")]:
             adapter = load(name, path)

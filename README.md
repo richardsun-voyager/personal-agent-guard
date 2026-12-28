@@ -104,6 +104,7 @@ Starts Guardian locally at **`http://127.0.0.1:8765`** and opens the unlocked we
 3. Restart your agent inside that folder:
    - **Codex CLI:** run `/hooks` once inside Codex to trust Guardian's hooks, then ask Codex to run `pwd`.
    - **Claude Code / OpenCode:** restart in the folder and ask it to list files.
+   - **Hermes (optional):** after enabling the plugin, restart the **Hermes background gateway** (not just the CLI) so the gateway reloads the plugin: `hermes gateway restart` (or `~/.local/bin/hermes gateway restart`), then restart Hermes in your folder.
 4. Confirm the tool call appears in **Overview & Feed** and check the **Protection Health Check** panel.
 
 <details>

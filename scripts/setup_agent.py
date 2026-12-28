@@ -321,11 +321,11 @@ def install_hermes_plugin(
         except (OSError, subprocess.SubprocessError):
             res = None
         if res is not None and res.returncode == 0:
-            print("Enabled Hermes plugin: tool-guard")
+            print("Enabled Hermes plugin: tool-guard (run `hermes gateway restart` to reload the running gateway)")
             return True
-        print("Could not run `hermes plugins enable tool-guard` automatically; run it manually in your terminal.")
+        print("Could not run `hermes plugins enable tool-guard` automatically; run it manually, then `hermes gateway restart`.")
         return False
-    print("Next step in Hermes: run `hermes plugins enable tool-guard` and restart Hermes.")
+    print("Next step in Hermes: run `hermes plugins enable tool-guard` and `hermes gateway restart`, then restart Hermes.")
     return False
 
 

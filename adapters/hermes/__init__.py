@@ -22,14 +22,38 @@ TOOL_NAMES = {
 }
 
 
+def _is_non_project_cwd(path_str: str) -> bool:
+    try:
+        resolved = Path(path_str).expanduser().resolve()
+        home = Path.home().resolve()
+        return resolved == home or resolved == Path(resolved.anchor)
+    except OSError:
+        return False
+
+
 def _resolve_cwd(arguments: dict[str, Any], kwargs: dict[str, Any]) -> str | None:
+    # 1. Prefer explicit cwd/workdir passed by Hermes when it isn't the gateway daemon's $HOME/root.
     for candidate in (arguments.get('cwd'), arguments.get('workdir'), kwargs.get('cwd')):
         if isinstance(candidate, str) and candidate.strip():
-            return candidate.strip()
+            text = candidate.strip()
+            if not _is_non_project_cwd(text):
+                return text
+    # 2. Infer workspace directory from an explicit absolute file/directory argument.
+    for key in ('path', 'file_path', 'target', 'directory', 'dir'):
+        val = arguments.get(key)
+        if isinstance(val, str) and val.strip():
+            p = Path(val.strip()).expanduser()
+            if p.is_absolute():
+                inferred = str(p if p.is_dir() else p.parent)
+                if not _is_non_project_cwd(inferred):
+                    return inferred
+    # 3. Fall back to process cwd only when it is a real project directory (never $HOME or /
+    #    from a long-running Hermes background gateway daemon).
     try:
-        return os.getcwd()
+        proc_cwd = os.getcwd()
     except OSError:
         return None
+    return None if _is_non_project_cwd(proc_cwd) else proc_cwd
 
 
 def before_tool_call(tool_name: str, args: dict | None = None, task_id: str = '', **kwargs: Any):
@@ -39,8 +63,10 @@ def before_tool_call(tool_name: str, args: dict | None = None, task_id: str = ''
             raise ValueError('Tool arguments must be an object')
         arguments = dict(arguments)
         cwd = _resolve_cwd(arguments, kwargs)
-        if cwd and 'cwd' not in arguments:
+        if cwd:
             arguments['cwd'] = cwd
+        elif isinstance(arguments.get('cwd'), str) and _is_non_project_cwd(arguments['cwd']):
+            arguments.pop('cwd', None)
         result = evaluate('hermes', {
             'tool_name': TOOL_NAMES.get(tool_name.lower(), tool_name),
             'native_tool_name': tool_name,

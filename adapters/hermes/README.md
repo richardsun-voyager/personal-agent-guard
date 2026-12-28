@@ -9,10 +9,20 @@ been removed. Existing local logs are not imported automatically.
 2. Ensure the `guardian` package is importable in Hermes's Python environment. From
    this checkout it is available directly; for a copied installation run
    `python3 -m pip install -e /path/to/personal-agent-guard` in Hermes's environment.
-3. Install/link `adapters/hermes` using your Hermes plugin installation mechanism, or
-   copy it into `~/.hermes/plugins/tool-guard` after installing the package.
-4. Enable it with `hermes plugins enable tool-guard` and restart Hermes.
-5. Verify a harmless call is observed by Guardian.
+3. Install `adapters/hermes` using `bash setup/setup-hermes.sh` or by checking **Hermes**
+   under **Optional agents** in Guardian's Protected Folders UI. *(On macOS, if Guardian
+   lives inside `~/Documents`, `~/Desktop`, or `~/Downloads`, Guardian installs a
+   self-contained copy directly into `~/.hermes/plugins/tool-guard` to avoid macOS TCC
+   `Operation not permitted` symlink errors.)*
+4. Enable the plugin if not already enabled (`hermes plugins enable tool-guard`), then
+   **restart the Hermes background gateway** so the running gateway reloads the plugin
+   (restarting only the Hermes CLI is not enough if the gateway is already running):
+   ```bash
+   hermes gateway restart
+   ```
+   *(If `hermes` is not on your PATH, run `~/.local/bin/hermes gateway restart`.)*
+5. Restart your Hermes CLI session inside the protected folder and verify a harmless
+   tool call is observed by Guardian.
 
 The default credential is `~/.local/state/agent-guardian/tokens/hermes`. Shared
 `GUARDIAN_*` variables are documented in the root README. Grant the real Hermes
