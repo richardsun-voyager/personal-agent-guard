@@ -76,6 +76,15 @@ def format_action_summary(approval: dict) -> tuple[str, str]:
     if target:
         headline += f" — {str(target).splitlines()[0][:80]}"
     prefix_lines: list[str] = []
+    review_ctx = body.get("review_context") or {}
+    if isinstance(review_ctx, dict) and review_ctx.get("tags"):
+        cat_label = str(review_ctx.get("category_label") or "Boundary Check").upper()
+        tag_str = ", ".join(str(t.get("label") or "") for t in review_ctx.get("tags", []) if t.get("label"))
+        summary = str(review_ctx.get("summary") or "")
+        icon = "🚨" if review_ctx.get("category") == "suspicious" else "🛡"
+        prefix_lines.append(f"{icon} {cat_label}: [{tag_str}]")
+        if summary:
+            prefix_lines.append(f"   {summary}")
     taint = body.get("taint") or {}
     if taint.get("warnings"):
         prefix_lines.append("⚠ PROMPT-INJECTION / TAINT: " + " | ".join(str(w) for w in taint["warnings"][:2]))

@@ -19,6 +19,7 @@ from .presets import (
     PROTECTION_PRESETS,
     SESSION_COMMAND_TTL_SECONDS,
     apply_preset_and_scoped_grants,
+    classify_review_context,
     eligible_scopes,
 )
 from .prompt_injection import (
@@ -381,6 +382,14 @@ class Guardian:
                 if result.get("decision") == "approval_required"
                 else []
             )
+            review_context = classify_review_context(
+                action,
+                result,
+                static_result=static_result,
+                taint_summary=taint_summary,
+                engine=engine,
+                sensitive_source=sensitive_source,
+            )
             if approval_id:
                 # An exact retry does not accrue trajectory risk twice.
                 if previous and result["decision"] != "block":
@@ -431,11 +440,17 @@ class Guardian:
                             approval_body["warnings"] = action_warnings
                         if scope_options:
                             approval_body["eligible_scopes"] = scope_options
+                        if review_context:
+                            approval_body["review_context"] = review_context
                         self.store.db.execute("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?,?)", (
                             approval_id, client, payload["instance_id"], payload.get("session_id"), fingerprint,
                             version, time.time() + 300, "pending", json.dumps(approval_body),
                         ))
-                        notify_detail = f"{action.get('native_tool_name') or action['kind']}: {result['reason']}"
+                        tag_prefix = ""
+                        if review_context and review_context.get("tags"):
+                            tag_labels = ", ".join(t["label"] for t in review_context["tags"][:2])
+                            tag_prefix = f"[{review_context['category_label']}: {tag_labels}] "
+                        notify_detail = f"{tag_prefix}{action.get('native_tool_name') or action['kind']}: {result['reason']}"
                         if static_result["badges"]:
                             notify_detail += f" [{' | '.join(static_result['badges'][:2])}]"
                         notify_payload = (
@@ -450,6 +465,8 @@ class Guardian:
                 result["warnings"] = action_warnings
             if matched_grant_id:
                 result["grant_id"] = matched_grant_id
+            if review_context:
+                result["review_context"] = review_context
 
             # Persist updated session taint & circuit breaker state.
             if taint_state is not None:
@@ -796,6 +813,16 @@ class Guardian:
                 engine=engine,
             )
             rules.extend(preset_rules)
+            shadow_review_context = classify_review_context(
+                action,
+                result,
+                static_result=static_result,
+                taint_summary=taint_summary,
+                engine=engine,
+                sensitive_source=sensitive_source,
+            )
+            if shadow_review_context:
+                result["review_context"] = shadow_review_context
 
             if taint_state is not None:
                 # Track data-flow taint for subsequent calls in the observed session (without tripping live breaker).

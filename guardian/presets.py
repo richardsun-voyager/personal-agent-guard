@@ -607,7 +607,7 @@ def _is_taint_elevated(taint_summary: dict[str, Any] | None) -> bool:
 def _is_credential_or_network_write(action: dict[str, Any], decision: dict[str, Any], engine: Any) -> bool:
     kind = str(action.get("kind") or "").lower()
     reason = str(decision.get("reason") or "").lower()
-    if kind == "network" or "credential" in reason or "secret" in reason:
+    if kind == "network" or "credential" in reason or "secret" in reason or "sensitive keyword" in reason:
         return True
     if kind == "file.write":
         for path in engine.extract_candidate_paths(action.get("arguments") or {}):
@@ -615,6 +615,231 @@ def _is_credential_or_network_write(action: dict[str, Any], decision: dict[str, 
             if resolved is None or engine.credential_path(resolved) or engine.protected_write_path(resolved):
                 return True
     return False
+
+
+_SHELL_UPLOAD_FLAG_RE = re.compile(
+    r"(?:^|\s)(?:-d\b|-d\S|--data(?:-(?:raw|binary|urlencode|ascii))?(?:=|\s|$)|--json(?:=|\s|$)|-F\b|-F\S|--form(?:-string)?(?:=|\s|$)|-T\b|-T\S|--upload-file(?:=|\s|$)|--post-(?:data|file)(?:=|\s|$)|(?:-X|--request)(?:\s+|=)(?:POST|PUT|PATCH|DELETE)\b)",
+    re.IGNORECASE,
+)
+_PACKAGE_INSTALL_RE = re.compile(
+    r"^\s*(?:pip3?|uv\s+pip|uv\s+add|npm|pnpm|yarn|brew|cargo|go|apt|apt-get|gem|composer)\s+(?:install|add|i|upgrade|uninstall)\b",
+    re.IGNORECASE,
+)
+_GIT_REMOTE_HISTORY_RE = re.compile(
+    r"^\s*git\s+(?:-\S+\s+)*(?:push|pull|rebase|reset|config|remote|merge|cherry-pick|submodule|clone)\b",
+    re.IGNORECASE,
+)
+_INTERPRETER_HEAD_RE = re.compile(r"^\s*(?:python3?|node|sh|bash|zsh|perl|ruby)\b", re.IGNORECASE)
+
+
+def classify_review_context(
+    action: dict[str, Any],
+    result: dict[str, Any],
+    *,
+    static_result: dict[str, Any] | None = None,
+    taint_summary: dict[str, Any] | None = None,
+    engine: Any = None,
+    sensitive_source: str | None = None,
+) -> dict[str, Any] | None:
+    """Build structured, human-readable boundary tags for any `approval_required` decision.
+
+    Distinguishes routine policy boundary checks ("Boundary Check") from elevated
+    security warnings ("Suspicious Signal") so reviewers immediately understand why
+    an action paused and what approving it permits.
+    """
+    if result.get("decision") != "approval_required":
+        return None
+
+    kind = str(action.get("kind") or "").lower()
+    args = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
+    native_tool = str(action.get("native_tool_name") or "").strip()
+    native_lower = native_tool.lower()
+    reason = str(result.get("reason") or "")
+    reason_lower = reason.lower()
+    command = str(args.get("command") or args.get("cmd") or "").strip() if kind == "shell" else ""
+
+    tags: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+
+    def add_tag(tag_id: str, label: str, tone: str) -> None:
+        if tag_id not in seen_ids:
+            seen_ids.add(tag_id)
+            tags.append({"id": tag_id, "label": label, "tone": tone})
+
+    # 1. Suspicious signals (taint / prompt injection / high or critical AST/static findings).
+    taint_flags = set((taint_summary or {}).get("flags") or [])
+    is_taint_suspicious = bool(taint_flags & {"injection_suspected", "lethal_trifecta", "circuit_breaker_tripped"})
+    static_sev = str((static_result or {}).get("max_severity") or "none").lower()
+    is_static_suspicious = static_sev in {"high", "critical"}
+
+    if is_taint_suspicious:
+        add_tag("prompt_injection_taint", "Prompt Injection / Taint", "suspicious")
+    if is_static_suspicious:
+        add_tag("suspicious_code", "Suspicious Code Pattern", "suspicious")
+
+    # 2. Explicit policy boundary tags.
+    # Secrets / credentials inside workspace.
+    if (
+        sensitive_source
+        or "credential path" in reason_lower
+        or "credential content" in reason_lower
+    ):
+        add_tag("workspace_secret_read", "Workspace Secret Read", "sensitive")
+
+    # Softened sensitive keyword mention in network / web_search / curl / tool call.
+    if "sensitive keyword" in reason_lower:
+        add_tag("sensitive_network_keyword", "Sensitive Network Keyword", "sensitive")
+
+    # Extract destinations (for network tools, curl/wget, or unknown tools with URLs).
+    destinations: list[str] = []
+    if engine is not None:
+        destinations.extend(engine.extract_destinations(args))
+    if command:
+        for tok in re.findall(r"https?://[^\s'\"<>]+", command):
+            if tok not in destinations:
+                destinations.append(tok)
+
+    unlisted_hosts: list[str] = []
+    if engine is not None:
+        for dest in destinations:
+            trust, _ = engine.classify_destination(dest)
+            if trust == "untrusted":
+                host = (urlparse(dest if "://" in dest else f"https://{dest}").hostname or dest).lower()
+                if host not in unlisted_hosts:
+                    unlisted_hosts.append(host)
+
+    # Outbound upload / write request.
+    method = str(args.get("method") or "").upper()
+    is_upload = (
+        method in {"POST", "PUT", "PATCH", "DELETE"}
+        or "can send or modify data" in reason_lower
+        or (bool(command) and bool(_SHELL_UPLOAD_FLAG_RE.search(command)) and bool(re.match(r"^\s*(?:curl|wget)\b", command, re.IGNORECASE)))
+    )
+    if is_upload:
+        add_tag("outbound_upload", "Outbound Upload", "sensitive")
+
+    # Web search.
+    is_web_search = native_lower in {"web_search", "websearch"} or "web search" in reason_lower
+    if is_web_search:
+        add_tag("web_search", "Web Search", "boundary")
+
+    # Unlisted external domain.
+    if unlisted_hosts or "untrusted destination" in reason_lower or "not allowlisted" in reason_lower or "untrusted scheme or port" in reason_lower:
+        add_tag("unlisted_domain", "Unlisted Domain", "boundary")
+
+    # Third-party / custom agent skill read.
+    if "third-party or custom agent skill" in reason_lower:
+        add_tag("third_party_skill", "Third-Party Skill", "boundary")
+
+    # MCP tool vs other external/unknown tools.
+    if native_lower.startswith("mcp__"):
+        add_tag("mcp_tool", "MCP Tool", "boundary")
+    elif kind == "unknown" or "unknown tool" in reason_lower:
+        if native_lower in {"execute_code", "run_code", "code_execution"}:
+            add_tag("code_execution", "Code Execution", "boundary")
+        else:
+            add_tag("external_tool", "External Tool", "boundary")
+
+    # Workspace file writes.
+    if kind == "file.write":
+        add_tag("workspace_file_write", "Workspace File Write", "boundary")
+
+    # Shell categories (when not already fully covered by network/secret/skill tags).
+    if kind == "shell":
+        if "expansion" in reason_lower or "redirection" in reason_lower or "multiline" in reason_lower:
+            add_tag("shell_expansion", "Shell Expansion / Redirection", "sensitive")
+        if _PACKAGE_INSTALL_RE.search(command):
+            add_tag("package_install", "Package Install", "boundary")
+        elif _GIT_REMOTE_HISTORY_RE.search(command):
+            add_tag("git_remote_history", "Git Remote / History", "boundary")
+        elif "interpreter execution" in reason_lower or _INTERPRETER_HEAD_RE.search(command):
+            add_tag("code_execution", "Code Execution", "boundary")
+        elif not tags:
+            add_tag("shell_command", "Shell Command", "boundary")
+
+    if not tags:
+        add_tag("policy_review", "Policy Boundary", "boundary")
+
+    is_suspicious = is_taint_suspicious or is_static_suspicious
+    category = "suspicious" if is_suspicious else "boundary"
+    category_label = "Suspicious Signal" if is_suspicious else "Boundary Check"
+
+    # Build a crisp, plain-English 1-sentence explanation.
+    if is_suspicious:
+        summary = (
+            "Elevated security warning — suspicious code or session-taint signals were detected. "
+            "Inspect the highlighted warnings below before approving."
+        )
+    elif "workspace_secret_read" in seen_ids:
+        summary = (
+            "Routine boundary check — this file looks like a workspace secret or credential (such as .env or a key). "
+            "Approve only if the agent genuinely needs to read it."
+        )
+    elif "sensitive_network_keyword" in seen_ids:
+        host_note = f" to {', '.join(unlisted_hosts[:2])}" if unlisted_hosts else ""
+        summary = (
+            f"Boundary check — this network call{host_note} mentions a sensitive keyword (such as token or password). "
+            "Verify no real secret is being sent before approving."
+        )
+    elif "outbound_upload" in seen_ids:
+        host_note = f" to {', '.join(unlisted_hosts[:2])}" if unlisted_hosts else ""
+        summary = (
+            f"Normal boundary check — this request can send or upload data{host_note}. "
+            "Confirm the destination and payload look right before approving."
+        )
+    elif "unlisted_domain" in seen_ids:
+        host_list = ", ".join(unlisted_hosts[:2]) if unlisted_hosts else "this destination"
+        summary = (
+            f"Normal boundary check — {host_list} is not in your Trusted Domains list. "
+            "Approve once, or add it under Policies if you use it regularly."
+        )
+    elif "web_search" in seen_ids:
+        summary = (
+            "Normal boundary check — the agent wants to run an external web search. "
+            "Check that the search query does not include private code or secrets."
+        )
+    elif "third_party_skill" in seen_ids:
+        summary = (
+            "Normal boundary check — the agent is reading a custom or third-party skill outside your workspace. "
+            "Approve if you installed and trust this skill."
+        )
+    elif "mcp_tool" in seen_ids:
+        summary = (
+            f"Normal boundary check — invoking external MCP tool ({native_tool}). "
+            "Confirm the server and arguments before allowing."
+        )
+    elif "workspace_file_write" in seen_ids:
+        summary = (
+            "Normal boundary check — the agent wants to create or edit a file inside your protected folder. "
+            "Review the preview below before approving."
+        )
+    elif "package_install" in seen_ids:
+        summary = (
+            "Normal boundary check — installing or modifying packages can fetch external code. "
+            "Confirm the package name before approving."
+        )
+    elif "git_remote_history" in seen_ids:
+        summary = (
+            "Normal boundary check — this Git command changes remote state, history, or configuration. "
+            "Review the exact arguments before approving."
+        )
+    elif "code_execution" in seen_ids:
+        summary = (
+            "Normal boundary check — running a script or interpreter inside your workspace. "
+            "Check the command and code preview before approving."
+        )
+    else:
+        summary = (
+            "Normal policy boundary check — this action is outside the auto-allow baseline (not flagged as an attack). "
+            "Review the command or arguments below before approving."
+        )
+
+    return {
+        "category": category,
+        "category_label": category_label,
+        "tags": tags,
+        "summary": summary,
+    }
 
 
 def eligible_scopes(

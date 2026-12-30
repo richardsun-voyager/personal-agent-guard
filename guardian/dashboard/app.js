@@ -594,6 +594,13 @@ function buildEventRow(event) {
     const label = decision.auto_allow_source.startsWith("scoped_grant:") ? "SCOPED GRANT" : "EVERYDAY PRESET"
     left.append(node("span", label, "chip chip-warn"))
   }
+  const eventReviewCtx = decision?.review_context
+  if (eventReviewCtx && Array.isArray(eventReviewCtx.tags) && eventReviewCtx.tags.length) {
+    for (const tag of eventReviewCtx.tags.slice(0, 2)) {
+      const tagTone = tag.tone === "suspicious" ? "chip-risk" : tag.tone === "sensitive" ? "chip-warn" : "chip-boundary"
+      left.append(node("span", tag.label, `chip ${tagTone}`))
+    }
+  }
 
   const headline = summarizeAction(event.body?.action) || event.body?.native_tool_name || event.kind
   left.append(node("span", headline, "action-headline"))
@@ -770,6 +777,36 @@ function renderApprovals(data) {
       countdown.dataset.expires = String(approval.expires)
       top.append(badges, countdown)
       card.append(top)
+
+      const reviewCtx = approval.body?.review_context
+      if (reviewCtx && Array.isArray(reviewCtx.tags) && reviewCtx.tags.length) {
+        const isSuspicious = reviewCtx.category === "suspicious"
+        const hasSensitive = reviewCtx.tags.some((t) => t.tone === "sensitive")
+        const boxTone = isSuspicious
+          ? "review-context-suspicious"
+          : hasSensitive
+            ? "review-context-sensitive"
+            : "review-context-boundary"
+        const ctxBox = node("div", undefined, `review-context-box ${boxTone}`)
+        const tagRow = node("div", undefined, "approval-badges")
+        const catClass = isSuspicious ? "badge-block" : hasSensitive ? "badge-review" : "badge-boundary"
+        tagRow.append(
+          node("span", (reviewCtx.category_label || "Boundary Check").toUpperCase(), `decision-badge ${catClass}`),
+        )
+        for (const tag of reviewCtx.tags) {
+          const pillTone = tag.tone === "suspicious"
+            ? "review-tag-suspicious"
+            : tag.tone === "sensitive"
+              ? "review-tag-sensitive"
+              : "review-tag-boundary"
+          tagRow.append(node("span", tag.label, `review-tag ${pillTone}`))
+        }
+        ctxBox.append(tagRow)
+        if (reviewCtx.summary) {
+          ctxBox.append(node("div", reviewCtx.summary, "review-context-summary"))
+        }
+        card.append(ctxBox)
+      }
 
       card.append(
         node("div", summarizeAction(action) || "Tool invocation", "action-headline"),

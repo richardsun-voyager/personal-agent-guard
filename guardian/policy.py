@@ -12,6 +12,13 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 SENSITIVE_PATH_PATTERNS = ['.env', '.ssh', 'id_rsa', 'id_ed25519', 'credentials', 'credential', 'secret', 'secrets', 'token', 'apikey', 'api_key', 'password', '/etc/passwd', '/etc/shadow', '/root', '/proc', '/sys', '/dev']
+SENSITIVE_NETWORK_PATH_PATTERNS = ['.env', '.ssh', 'id_rsa', 'id_ed25519', '/etc/passwd', '/etc/shadow', '/root', '/proc', '/sys', '/dev']
+SENSITIVE_NETWORK_KEYWORDS = ['credentials', 'credential', 'secrets', 'secret', 'token', 'apikey', 'api_key', 'password']
+SENSITIVE_CREDENTIAL_ARG_KEYS = {
+    'token', 'access_token', 'refresh_token', 'auth_token', 'bearer_token',
+    'api_key', 'apikey', 'x-api-key', 'password', 'passwd', 'secret',
+    'client_secret', 'private_key', 'authorization', 'cookie', 'credentials', 'credential',
+}
 CREDENTIAL_CONTENT_PATTERNS = [
     ('private_key', re.compile('-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----')),
     ('api_token', re.compile('\\b(?:api[_-]?key|token|password|secret)\\b\\s*[:=]\\s*[^\\s,;]+', re.IGNORECASE)),
@@ -79,6 +86,46 @@ class PolicyEngine:
         for pattern in self.SENSITIVE_PATH_PATTERNS:
             if pattern.lower() in lowered:
                 return pattern
+        return None
+
+    def contains_sensitive_network_path(self, value: str) -> Optional[str]:
+        lowered = value.lower()
+        for pattern in SENSITIVE_NETWORK_PATH_PATTERNS:
+            if pattern in lowered:
+                return pattern
+        return None
+
+    def contains_credential_content(self, value: str) -> Optional[str]:
+        for label, pattern in self.CREDENTIAL_CONTENT_PATTERNS:
+            if pattern.search(value):
+                return label
+        return None
+
+    def contains_credential_arg_key(self, args: Any) -> Optional[str]:
+        """Detect structured credential fields (e.g., {'token': 'real-val'} or Authorization headers)."""
+        if isinstance(args, dict):
+            for key, value in args.items():
+                norm = str(key).strip().lower()
+                if norm in SENSITIVE_CREDENTIAL_ARG_KEYS:
+                    if isinstance(value, str) and value.strip():
+                        return norm
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        return norm
+                nested = self.contains_credential_arg_key(value)
+                if nested:
+                    return nested
+        elif isinstance(args, list):
+            for item in args:
+                nested = self.contains_credential_arg_key(item)
+                if nested:
+                    return nested
+        return None
+
+    def contains_sensitive_keyword(self, value: str) -> Optional[str]:
+        lowered = value.lower()
+        for keyword in SENSITIVE_NETWORK_KEYWORDS:
+            if keyword in lowered:
+                return keyword
         return None
 
     def resolve_workspace_path(self, path_text: str) -> Optional[Path]:
@@ -808,9 +855,14 @@ class PolicyEngine:
                 return self.require_approval(f'Prefixed or explicit-path command requires review: {first_word}', risk='high')
             return self.allow('mkdir creates directories inside workspace')
         if cmd_name in {'curl', 'wget'}:
-            sensitive = self.contains_sensitive_text(' '.join(command_args))
-            if sensitive:
-                return self.block(f'Network command references sensitive data or path: {sensitive}')
+            joined_args = ' '.join(command_args)
+            sensitive_path = self.contains_sensitive_network_path(joined_args)
+            if sensitive_path:
+                return self.block(f'Network command references sensitive path: {sensitive_path}')
+            cred_label = self.contains_credential_content(joined_args)
+            if cred_label:
+                return self.block(f'Network command contains credential pattern: {cred_label}')
+            sensitive_keyword = self.contains_sensitive_keyword(joined_args)
             raw_out_paths, dir_opts, uses_remote_name, parsed_urls = self.extract_network_output_targets(
                 cmd_name, command_args
             )
@@ -863,6 +915,13 @@ class PolicyEngine:
             elif any(part in {'--post-data', '--post-file'} or part.startswith(('--post-data=', '--post-file=')) for part in command_args):
                 method = 'POST'
             network_decision = self.evaluate_network_tool(cmd_name, {'url': destinations, 'method': method})
+            if network_decision['decision'] == 'block':
+                return network_decision
+            if sensitive_keyword:
+                return self.require_approval(
+                    f'Network command mentions sensitive keyword ({sensitive_keyword}) — review before allowing',
+                    risk='high',
+                )
             if network_decision['decision'] != 'allow':
                 return network_decision
             return self.require_approval(f'Shell network command requires approval: {first_word}', risk='medium')
@@ -1197,16 +1256,25 @@ class PolicyEngine:
 
     def evaluate_network_tool(self, tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         serialized = self.serialize_args(args)
-        sensitive = self.contains_sensitive_text(serialized.lower())
-        if sensitive:
-            return self.block(f'Network request appears to include sensitive string: {sensitive}')
-        for label, pattern in self.CREDENTIAL_CONTENT_PATTERNS:
-            if pattern.search(serialized):
-                return self.block(f'Network request contains credential pattern: {label}')
+        sensitive_path = self.contains_sensitive_network_path(serialized)
+        if sensitive_path:
+            return self.block(f'Network request references sensitive path: {sensitive_path}')
+        cred_label = self.contains_credential_content(serialized)
+        if cred_label:
+            return self.block(f'Network request contains credential pattern: {cred_label}')
+        cred_key = self.contains_credential_arg_key(args)
+        if cred_key:
+            return self.block(f'Network request includes credential field: {cred_key}')
+        sensitive_keyword = self.contains_sensitive_keyword(serialized)
         is_web_search = tool_name.lower() in {'web_search', 'websearch'}
         destinations = self.extract_destinations(args)
         if not destinations:
             if is_web_search:
+                if sensitive_keyword:
+                    return self.require_approval(
+                        f'Web search mentions sensitive keyword ({sensitive_keyword}) — review before allowing',
+                        risk='high',
+                    )
                 return self.require_approval('Web search requires approval', risk='medium')
             return self.block('Network tool call has no explicit destination')
         untrusted = False
@@ -1217,10 +1285,25 @@ class PolicyEngine:
             if trust == 'untrusted':
                 untrusted = True
         if is_web_search:
+            if sensitive_keyword:
+                return self.require_approval(
+                    f'Web search mentions sensitive keyword ({sensitive_keyword}) — review before allowing',
+                    risk='high',
+                )
             return self.require_approval('Web search requires approval', risk='medium')
         method = str(args.get('method', 'GET')).upper()
         if method in {'POST', 'PUT', 'PATCH', 'DELETE'}:
+            if sensitive_keyword:
+                return self.require_approval(
+                    f'Network method {method} mentions sensitive keyword ({sensitive_keyword}) and can send or modify data',
+                    risk='high',
+                )
             return self.require_approval(f'Network method {method} can send or modify data', risk='high')
+        if sensitive_keyword:
+            return self.require_approval(
+                f'Network request mentions sensitive keyword ({sensitive_keyword}) — review before allowing',
+                risk='high',
+            )
         if untrusted:
             return self.require_approval('Read request to an untrusted destination', risk='medium')
         return self.allow('Read request targets a trusted destination')
@@ -1233,12 +1316,21 @@ class PolicyEngine:
                 return self.block(f'Blocked network destination: {reason}: {destination}')
         if destinations:
             serialized = self.serialize_args(args)
-            sensitive = self.contains_sensitive_text(serialized.lower())
-            if sensitive:
-                return self.block(f'Tool request with destination references sensitive string: {sensitive}')
-            for label, pattern in self.CREDENTIAL_CONTENT_PATTERNS:
-                if pattern.search(serialized):
-                    return self.block(f'Tool request with destination contains credential pattern: {label}')
+            sensitive_path = self.contains_sensitive_network_path(serialized)
+            if sensitive_path:
+                return self.block(f'Tool request with destination references sensitive path: {sensitive_path}')
+            cred_label = self.contains_credential_content(serialized)
+            if cred_label:
+                return self.block(f'Tool request with destination contains credential pattern: {cred_label}')
+            cred_key = self.contains_credential_arg_key(args)
+            if cred_key:
+                return self.block(f'Tool request with destination includes credential field: {cred_key}')
+            sensitive_keyword = self.contains_sensitive_keyword(serialized)
+            if sensitive_keyword:
+                return self.require_approval(
+                    f'Tool request with destination mentions sensitive keyword ({sensitive_keyword}) — review before allowing',
+                    risk='high',
+                )
         return self.require_approval(f'Unknown tool requires approval: {tool_name}', risk='medium')
 
     def evaluate_tool_call(self, payload: Dict[str, Any]) -> Dict[str, Any]:
