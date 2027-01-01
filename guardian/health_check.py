@@ -276,13 +276,45 @@ def _inspect_dsh_file(path: Path) -> dict[str, Any]:
 def check_protection_health(config: Any, store: Any) -> dict[str, Any]:
     """Build a plain-English Protection Health Check report across all protected folders."""
     installed_agents = detect_installed_agents()
-    eval_counts: dict[str, int] = {}
-    lifecycle_counts: dict[str, int] = {}
-    for row in store.db.execute("SELECT client, kind, COUNT(*) AS c FROM events GROUP BY client, kind"):
+    project_roots: dict[str, Path] = {
+        pid: Path(info["root"]).expanduser().resolve()
+        for pid, info in config.projects.items()
+    }
+    eval_counts_by_project: dict[tuple[str, str], int] = {}
+    lifecycle_counts_by_project: dict[tuple[str, str], int] = {}
+    unscoped_lifecycle_counts: dict[str, int] = {}
+
+    for row in store.db.execute(
+        """SELECT client, kind,
+                  COALESCE(NULLIF(json_extract(body, '$.decision.project_id'), ''),
+                           NULLIF(json_extract(body, '$.project_id'), '')) AS proj_id,
+                  json_extract(body, '$.cwd') AS cwd,
+                  COUNT(*) AS c
+           FROM events
+           WHERE kind IN ('guard.decided', 'session.started', 'session.ended')
+           GROUP BY client, kind, proj_id, cwd"""
+    ):
+        cli = row["client"]
+        cnt = int(row["c"])
+        proj_id = row["proj_id"]
+        if not proj_id and isinstance(row["cwd"], str) and row["cwd"].strip():
+            try:
+                resolved_cwd = Path(row["cwd"]).expanduser().resolve()
+                matches = [pid for pid, root in project_roots.items() if resolved_cwd.is_relative_to(root)]
+                if matches:
+                    proj_id = max(matches, key=lambda pid: len(project_roots[pid].parts))
+            except OSError:
+                proj_id = None
         if row["kind"] == "guard.decided":
-            eval_counts[row["client"]] = eval_counts.get(row["client"], 0) + int(row["c"])
-        elif row["kind"] in {"session.started", "session.ended"}:
-            lifecycle_counts[row["client"]] = lifecycle_counts.get(row["client"], 0) + int(row["c"])
+            if proj_id:
+                key = (cli, proj_id)
+                eval_counts_by_project[key] = eval_counts_by_project.get(key, 0) + cnt
+        else:
+            if proj_id:
+                key = (cli, proj_id)
+                lifecycle_counts_by_project[key] = lifecycle_counts_by_project.get(key, 0) + cnt
+            else:
+                unscoped_lifecycle_counts[cli] = unscoped_lifecycle_counts.get(cli, 0) + cnt
 
     dsh_desktop_observing = False
     for row in store.db.execute("SELECT capabilities FROM instances WHERE client='deepseek-harness'"):
@@ -315,8 +347,10 @@ def check_protection_health(config: Any, store: Any) -> dict[str, Any]:
 
         for agent_slug, result in checks.items():
             granted = proj_id in (config.clients.get(agent_slug, {}).get("projects") or [])
-            seen_evals = eval_counts.get(agent_slug, 0)
-            seen_sessions = lifecycle_counts.get(agent_slug, 0)
+            seen_evals = eval_counts_by_project.get((agent_slug, proj_id), 0)
+            seen_sessions = lifecycle_counts_by_project.get((agent_slug, proj_id), 0)
+            if seen_sessions == 0 and granted:
+                seen_sessions = unscoped_lifecycle_counts.get(agent_slug, 0)
 
             status = result["status"]
             hint = ""
@@ -397,12 +431,14 @@ def check_protection_health(config: Any, store: Any) -> dict[str, Any]:
             h["status"] in {"verified", "installed", "needs_trust", "awaiting_tool_call", "observing_desktop"}
             for h in hooks.values()
         )
+        any_verified = any(h["status"] == "verified" for h in hooks.values())
         projects_health.append(
             {
                 "project_id": proj_id,
                 "root": str(proj_root),
                 "folder_exists": folder_exists,
                 "any_hooked": any_hooked,
+                "any_verified": any_verified,
                 "hooks": hooks,
             }
         )

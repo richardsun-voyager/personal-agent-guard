@@ -6,7 +6,14 @@ retention_days = 30
 root = "/path/to/your/project"
 
 [profiles.default]
+# Hostnames (e.g. "arxiv.org") or optional host/path prefixes (e.g. "github.com/my-org").
 trusted_destinations = ["arxiv.org"]
+# Optional workspace folder/file patterns to gate or block (e.g. ["billing/**", "*.csv"]).
+# sensitive_path_globs = ["billing/**", "*.csv"]
+# sensitive_path_effect = "approval_required"  # or "block"
+# Optional confidential DLP keywords blocked (or reviewed) on outbound network calls.
+# sensitive_keywords = ["PROJECT_CONFIDENTIAL"]
+# sensitive_keyword_effect = "block"  # or "approval_required"
 # Legacy score settings: approval requests do not accumulate risk or cause lockout.
 # approval_threshold is accepted for compatibility; block_threshold caps denial history.
 approval_threshold = 4

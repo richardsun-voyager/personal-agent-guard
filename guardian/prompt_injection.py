@@ -14,6 +14,8 @@ Zero LLM dependencies. Defends at the data-flow and capability layer:
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import math
 import re
 import time
@@ -21,6 +23,22 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .policy import CREDENTIAL_CONTENT_PATTERNS
+
+
+NON_SEMANTIC_BREAKER_ARG_KEYS = {
+    "description",
+    "justification",
+    "reason",
+    "explanation",
+    "summary",
+    "title",
+    "label",
+    "timeout",
+    "timeout_ms",
+    "run_in_background",
+    "sandbox_permissions",
+    "dangerouslydisablesandbox",
+}
 
 
 MAX_SCAN_TEXT_CHARS = 128 * 1024
@@ -319,6 +337,32 @@ def is_sensitive_read_decision(action: dict[str, Any], decision: dict[str, Any])
             target = target[0] if target else kind
         return f"{kind}:{str(target)[:60]}"
     return None
+
+
+def breaker_action_fingerprint(action: dict[str, Any]) -> str:
+    """Compute a normalized semantic action fingerprint for circuit-breaker counting.
+
+    Excludes non-executable descriptive metadata (such as Claude Code's `description` field
+    or timeouts) and normalizes whitespace in shell commands so identical repeated commands
+    are not miscounted as distinct blocked attempts across different agent clients.
+    """
+    kind = str(action.get("kind") or "").lower()
+    args = action.get("arguments")
+    normalized_args: dict[str, Any] = {}
+    if isinstance(args, dict):
+        for key, value in args.items():
+            if str(key).strip().lower() in NON_SEMANTIC_BREAKER_ARG_KEYS:
+                continue
+            if kind == "shell" and str(key).strip().lower() in {"command", "cmd", "input"} and isinstance(value, str):
+                normalized_args[str(key)] = " ".join(value.split())
+            else:
+                normalized_args[str(key)] = value
+    canonical = {
+        "kind": kind,
+        "native_tool_name": action.get("native_tool_name"),
+        "arguments": normalized_args,
+    }
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
 def record_block_and_check_breaker(

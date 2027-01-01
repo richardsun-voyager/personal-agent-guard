@@ -202,9 +202,13 @@ def remove_project(config_path: Path, project_id: str) -> bool:
 
 
 def validate_hostname(host: str) -> str:
-    cleaned = str(host or "").strip().lower().rstrip(".")
-    if not cleaned or "://" in cleaned or "/" in cleaned or "@" in cleaned or ":" in cleaned:
-        raise ValueError("Enter a plain hostname such as docs.example.com (no scheme, path, or port)")
+    raw = str(host or "").strip()
+    if not raw or "://" in raw or "@" in raw or ":" in raw or "?" in raw or "#" in raw or "\\" in raw:
+        raise ValueError("Enter a plain hostname (e.g. docs.example.com) or host/path-prefix (e.g. github.com/my-org)")
+    host_part, sep, path_part = raw.partition("/")
+    cleaned = host_part.lower().rstrip(".")
+    if not cleaned:
+        raise ValueError("Enter a plain hostname (e.g. docs.example.com) or host/path-prefix (e.g. github.com/my-org)")
     if cleaned == "localhost" or cleaned.endswith(".localhost"):
         raise ValueError("Loopback hostnames cannot be added as trusted destinations")
     try:
@@ -215,7 +219,15 @@ def validate_hostname(host: str) -> str:
             raise
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+", cleaned):
         raise ValueError(f"Invalid hostname: {host}")
-    return cleaned
+    if not sep:
+        return cleaned
+    trimmed_path = path_part.strip("/")
+    if not trimmed_path:
+        return cleaned
+    segments = trimmed_path.split("/")
+    if any(not seg or seg in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._~-]+", seg) for seg in segments):
+        raise ValueError(f"Invalid trusted destination path prefix: {host}")
+    return f"{cleaned}/{'/'.join(segments)}"
 
 
 def update_trusted_destinations(
@@ -225,19 +237,33 @@ def update_trusted_destinations(
     add: str | None = None,
     remove: str | None = None,
 ) -> list[str]:
-    """Add or remove a trusted HTTPS hostname in a policy profile."""
+    """Add or remove a trusted HTTPS hostname or host/path-prefix in a policy profile."""
     original = config_path.read_text(encoding="utf-8")
     data = tomllib.loads(original)
     if profile not in data.get("profiles", {}):
         raise ValueError(f"Unknown profile: {profile}")
-    hosts = [h.lower().rstrip(".") for h in data["profiles"][profile].get("trusted_destinations", [])]
+    hosts = []
+    for raw_h in data["profiles"][profile].get("trusted_destinations", []):
+        item = str(raw_h).strip()
+        if "/" in item:
+            hp, pp = item.split("/", 1)
+            norm = f"{hp.lower().rstrip('.')}/{pp.strip('/')}" if pp.strip("/") else hp.lower().rstrip(".")
+        else:
+            norm = item.lower().rstrip(".")
+        if norm:
+            hosts.append(norm)
 
     if add is not None:
         host = validate_hostname(add)
         if host not in hosts:
             hosts.append(host)
     if remove is not None:
-        target = str(remove).strip().lower().rstrip(".")
+        raw_rem = str(remove).strip()
+        if "/" in raw_rem:
+            hp, pp = raw_rem.split("/", 1)
+            target = f"{hp.lower().rstrip('.')}/{pp.strip('/')}" if pp.strip("/") else hp.lower().rstrip(".")
+        else:
+            target = raw_rem.lower().rstrip(".")
         hosts = [h for h in hosts if h != target]
 
     updated = _replace_or_insert_key_in_section(

@@ -4,11 +4,40 @@ from __future__ import annotations
 
 from collections import Counter
 from pathlib import Path
+import re
 from typing import Any
 from urllib.parse import urlparse
 
 from .presets import command_scope_signature
 from .trajectory_analysis import DEFAULT_PERIOD, load_trajectories
+
+
+_SHELL_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+
+
+def _extract_hosts(action: dict[str, Any]) -> list[str]:
+    args = action.get("arguments") or {}
+    raw_urls: list[str] = []
+    for key in ("url", "uri", "endpoint", "destination", "destination_url"):
+        val = args.get(key)
+        if isinstance(val, str) and val:
+            raw_urls.append(val)
+        elif isinstance(val, list):
+            raw_urls.extend(str(item) for item in val if isinstance(item, str) and item)
+    if action.get("kind") == "shell":
+        cmd = str(args.get("command") or args.get("cmd") or "")
+        raw_urls.extend(_SHELL_URL_RE.findall(cmd))
+    hosts: list[str] = []
+    for url in raw_urls:
+        try:
+            host = urlparse(url if "://" in url else f"https://{url}").hostname
+            if host:
+                norm = host.lower().rstrip(".")
+                if norm and norm not in hosts:
+                    hosts.append(norm)
+        except ValueError:
+            continue
+    return hosts
 
 
 def build_local_digest(
@@ -25,6 +54,8 @@ def build_local_digest(
 
     files_edited: Counter[str] = Counter()
     domains_contacted: Counter[str] = Counter()
+    domains_blocked: Counter[str] = Counter()
+    completed_tools = 0
     approved_commands: Counter[str] = Counter()
     blocked_reasons: Counter[str] = Counter()
     static_signals: Counter[str] = Counter()
@@ -38,6 +69,9 @@ def build_local_digest(
             kind = ev.get("kind")
             if kind == "security.prompt_injection_detected":
                 taint_alerts += 1
+                continue
+            if kind == "tool.completed":
+                completed_tools += 1
                 continue
             action = ev.get("action") or {}
             decision = ev.get("decision") or {}
@@ -65,14 +99,14 @@ def build_local_digest(
                 elif p:
                     files_edited[str(p)] += 1
 
-            url = args.get("url") or args.get("uri") or args.get("endpoint")
-            if isinstance(url, str) and url:
-                try:
-                    host = urlparse(url if "://" in url else f"https://{url}").hostname
-                    if host:
-                        domains_contacted[host.lower()] += 1
-                except ValueError:
-                    pass
+            hosts = _extract_hosts(action)
+            if hosts:
+                if effect == "allow":
+                    for host in hosts:
+                        domains_contacted[host] += 1
+                elif effect in {"block", "approval_required"}:
+                    for host in hosts:
+                        domains_blocked[host] += 1
 
             if effect == "approval_required" and act_kind == "shell":
                 cmd = str(args.get("command") or args.get("cmd") or "")
@@ -116,19 +150,24 @@ def build_local_digest(
         f"LOCAL SAFETY DIGEST — {window['period']} ({window['start_utc']} to {window['end_utc']})",
         "=" * 72,
         f"Total events: {summary['total_events_in_window']}  |  Sessions: {summary['session_count']}  |  Agents: {', '.join(summary['clients']) or 'none'}",
-        f"Decisions:    Allow={decisions.get('allow', 0)}  |  Review={decisions.get('approval_required', 0)}  |  Block={decisions.get('block', 0)}",
+        f"Decisions:    Allow={decisions.get('allow', 0)}  |  Review={decisions.get('approval_required', 0)}  |  Block={decisions.get('block', 0)}  |  Completed outcomes={completed_tools}",
         f"Convenience:  Auto-allowed by Everyday preset={auto_allowed_preset}  |  Auto-allowed by scoped grants={auto_allowed_grant}",
         f"Alerts:       Prompt-injection/taint escalations={taint_alerts}  |  Static AST capability flags={sum(static_signals.values())}",
         "",
     ]
     if files_edited:
-        lines.append("Most Edited Files:")
+        lines.append("Allowed File Edits (proposals):")
         for fname, cnt in files_edited.most_common(8):
             lines.append(f"  - {fname} ({cnt}x)")
         lines.append("")
     if domains_contacted:
-        lines.append("External Domains Contacted:")
+        lines.append("Allowed External Domains (proposals):")
         for host, cnt in domains_contacted.most_common(8):
+            lines.append(f"  - {host} ({cnt}x)")
+        lines.append("")
+    if domains_blocked:
+        lines.append("Blocked / Review-Gated External Domains (not allowed):")
+        for host, cnt in domains_blocked.most_common(8):
             lines.append(f"  - {host} ({cnt}x)")
         lines.append("")
     if blocked_reasons:
@@ -146,10 +185,12 @@ def build_local_digest(
         "metrics": {
             "auto_allowed_preset": auto_allowed_preset,
             "auto_allowed_grant": auto_allowed_grant,
+            "completed_tools": completed_tools,
             "taint_alerts": taint_alerts,
             "static_signals": dict(static_signals),
             "files_edited": dict(files_edited.most_common(10)),
             "domains_contacted": dict(domains_contacted.most_common(10)),
+            "domains_blocked": dict(domains_blocked.most_common(10)),
             "blocked_reasons": dict(blocked_reasons.most_common(8)),
         },
         "suggestions": suggestions,

@@ -959,9 +959,12 @@ function renderHealthCheck(data) {
   if (health.issues_count > 0) {
     pill.className = "status-pill status-warn"
     pill.textContent = `${health.issues_count} hook issue${health.issues_count > 1 ? "s" : ""} found`
-  } else if (projects.some((p) => p.any_hooked)) {
+  } else if (projects.some((p) => p.any_verified)) {
     pill.className = "status-pill status-online"
-    pill.textContent = "Hooks healthy"
+    pill.textContent = "Protection verified"
+  } else if (projects.some((p) => p.any_hooked)) {
+    pill.className = "status-pill status-warn"
+    pill.textContent = "Hooks installed (run a tool to verify)"
   } else {
     pill.className = "status-pill status-warn"
     pill.textContent = "No agent hooks installed yet"

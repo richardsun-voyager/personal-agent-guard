@@ -144,7 +144,7 @@ def _safe_download_output_file(raw_path: str, engine: Any) -> bool:
     resolved = engine.resolve_workspace_path(raw_path)
     if resolved is None:
         return False
-    if engine.protected_write_path(resolved) or engine.credential_path(resolved):
+    if engine.protected_write_path(resolved) or engine.credential_path(resolved) or engine.matched_sensitive_path_glob(resolved):
         return False
     return True
 
@@ -153,7 +153,7 @@ def _safe_download_output_dir(raw_path: str, engine: Any) -> bool:
     resolved = engine.resolve_workspace_path(raw_path)
     if resolved is None:
         return False
-    if engine.protected_write_path(resolved) or engine.credential_path(resolved):
+    if engine.protected_write_path(resolved) or engine.credential_path(resolved) or engine.matched_sensitive_path_glob(resolved):
         return False
     return True
 
@@ -180,7 +180,7 @@ def is_safe_trusted_get_download(command: str, engine: Any) -> tuple[bool, list[
     cmd = first.lower()
     if cmd not in {"curl", "wget"}:
         return False, []
-    if engine.contains_sensitive_text(command):
+    if engine.contains_sensitive_text(command) or engine.contains_custom_sensitive_keyword(command):
         return False, []
 
     args = tokens[1:]
@@ -607,12 +607,25 @@ def _is_taint_elevated(taint_summary: dict[str, Any] | None) -> bool:
 def _is_credential_or_network_write(action: dict[str, Any], decision: dict[str, Any], engine: Any) -> bool:
     kind = str(action.get("kind") or "").lower()
     reason = str(decision.get("reason") or "").lower()
-    if kind == "network" or "credential" in reason or "secret" in reason or "sensitive keyword" in reason:
+    if (
+        kind == "network"
+        or "credential" in reason
+        or "secret" in reason
+        or "sensitive keyword" in reason
+        or "confidential keyword" in reason
+        or "sensitive pattern" in reason
+        or "sensitive path pattern" in reason
+    ):
         return True
     if kind == "file.write":
         for path in engine.extract_candidate_paths(action.get("arguments") or {}):
             resolved = engine.resolve_workspace_path(path)
-            if resolved is None or engine.credential_path(resolved) or engine.protected_write_path(resolved):
+            if (
+                resolved is None
+                or engine.credential_path(resolved)
+                or engine.protected_write_path(resolved)
+                or engine.matched_sensitive_path_glob(resolved)
+            ):
                 return True
     return False
 
@@ -687,8 +700,12 @@ def classify_review_context(
         add_tag("workspace_secret_read", "Workspace Secret Read", "sensitive")
 
     # Softened sensitive keyword mention in network / web_search / curl / tool call.
-    if "sensitive keyword" in reason_lower:
+    if "sensitive keyword" in reason_lower or "confidential keyword" in reason_lower:
         add_tag("sensitive_network_keyword", "Sensitive Network Keyword", "sensitive")
+
+    # User-configured sensitive folder/file pattern inside workspace.
+    if "sensitive pattern" in reason_lower or "sensitive path pattern" in reason_lower:
+        add_tag("sensitive_path_pattern", "Sensitive Path Pattern", "sensitive")
 
     # Extract destinations (for network tools, curl/wget, or unknown tools with URLs).
     destinations: list[str] = []

@@ -77,6 +77,18 @@ class Configuration:
         profile = {**self.profiles["default"], **self.profiles[name]}
         if name != "default":
             profile["rules"] = self.profiles["default"].get("rules", []) + self.profiles[name].get("rules", [])
+            profile["sensitive_path_globs"] = list(
+                dict.fromkeys(
+                    list(self.profiles["default"].get("sensitive_path_globs", []))
+                    + list(self.profiles[name].get("sensitive_path_globs", []))
+                )
+            )
+            profile["sensitive_keywords"] = list(
+                dict.fromkeys(
+                    list(self.profiles["default"].get("sensitive_keywords", []))
+                    + list(self.profiles[name].get("sensitive_keywords", []))
+                )
+            )
         approval = profile.get("approval_threshold", 4)
         block = profile.get("block_threshold", 8)
         if not isinstance(approval, int) or not isinstance(block, int) or not 1 <= approval < block:
@@ -84,7 +96,19 @@ class Configuration:
         import re
         hosts = profile.get("trusted_destinations", [])
         if not isinstance(hosts, list) or any(not isinstance(host, str) or not host for host in hosts):
-            raise ValueError("trusted_destinations must be a list of hostnames")
+            raise ValueError("trusted_destinations must be a list of hostnames or host/path-prefix entries")
+        globs = profile.get("sensitive_path_globs", [])
+        if not isinstance(globs, list) or any(not isinstance(item, str) or not item.strip() for item in globs):
+            raise ValueError("sensitive_path_globs must be a list of non-empty glob strings")
+        path_effect = profile.get("sensitive_path_effect", "approval_required")
+        if path_effect not in {"approval_required", "block"}:
+            raise ValueError("sensitive_path_effect must be 'approval_required' or 'block'")
+        keywords = profile.get("sensitive_keywords", [])
+        if not isinstance(keywords, list) or any(not isinstance(item, str) or not item.strip() for item in keywords):
+            raise ValueError("sensitive_keywords must be a list of non-empty keyword strings")
+        kw_effect = profile.get("sensitive_keyword_effect", "block")
+        if kw_effect not in {"approval_required", "block"}:
+            raise ValueError("sensitive_keyword_effect must be 'approval_required' or 'block'")
         for rule in profile.get("rules", []):
             if rule.get("effect") not in {"block", "approval_required"} or not rule.get("id"):
                 raise ValueError("Rules need an id and a restrictive effect")

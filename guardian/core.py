@@ -24,6 +24,7 @@ from .presets import (
 )
 from .prompt_injection import (
     apply_post_tool_signals,
+    breaker_action_fingerprint,
     evaluate_taint_escalation,
     is_sensitive_read_decision,
     is_untrusted_source_action,
@@ -266,11 +267,40 @@ class Guardian:
             if engine is None:
                 state = self.store.db.execute("SELECT state FROM risk WHERE scope=?", (scope,)).fetchone()
                 policy = self.config.policy(profile)
+                project_profile = self.config.projects[project].get("profile")
+                proj_policy = self.config.policy(project_profile) if project_profile else {}
+                combined_globs = list(
+                    dict.fromkeys(
+                        list(policy.get("sensitive_path_globs", []))
+                        + list(proj_policy.get("sensitive_path_globs", []))
+                    )
+                )
+                combined_keywords = list(
+                    dict.fromkeys(
+                        list(policy.get("sensitive_keywords", []))
+                        + list(proj_policy.get("sensitive_keywords", []))
+                    )
+                )
+                path_effect = (
+                    "block"
+                    if "block" in {policy.get("sensitive_path_effect"), proj_policy.get("sensitive_path_effect")}
+                    else policy.get("sensitive_path_effect", "approval_required")
+                )
+                kw_effect = (
+                    "block"
+                    if "block" in {policy.get("sensitive_keyword_effect", "block"), proj_policy.get("sensitive_keyword_effect")}
+                    else policy.get("sensitive_keyword_effect", "block")
+                )
                 engine = PolicyEngine(
                     self.config.projects[project]["root"],
                     trusted_destinations=policy.get("trusted_destinations", []),
                     session_risk=json.loads(state["state"]) if state else {},
-                    approval_threshold=policy.get("approval_threshold", 4), block_threshold=policy.get("block_threshold", 8),
+                    approval_threshold=policy.get("approval_threshold", 4),
+                    block_threshold=policy.get("block_threshold", 8),
+                    sensitive_path_globs=combined_globs,
+                    sensitive_path_effect=path_effect,
+                    sensitive_keywords=combined_keywords,
+                    sensitive_keyword_effect=kw_effect,
                 )
                 # Bound process memory; durable state is reloaded on demand.
                 if len(self.engines) >= 1000:
@@ -471,7 +501,7 @@ class Guardian:
             # Persist updated session taint & circuit breaker state.
             if taint_state is not None:
                 if result["decision"] == "block" and not using_approval and self.mode == "normal":
-                    if record_block_and_check_breaker(taint_state, fingerprint):
+                    if record_block_and_check_breaker(taint_state, breaker_action_fingerprint(action)):
                         rules.append("taint.circuit_breaker_tripped")
                         notify_payload = (
                             f"Guardian Circuit Breaker Tripped ({client})",
@@ -732,12 +762,40 @@ class Guardian:
                 profile = "default"
             version = self.config.version(profile, matched_project)
             policy = self.config.policy(profile)
+            project_profile = self.config.projects[matched_project].get("profile")
+            proj_policy = self.config.policy(project_profile) if project_profile else {}
+            combined_globs = list(
+                dict.fromkeys(
+                    list(policy.get("sensitive_path_globs", []))
+                    + list(proj_policy.get("sensitive_path_globs", []))
+                )
+            )
+            combined_keywords = list(
+                dict.fromkeys(
+                    list(policy.get("sensitive_keywords", []))
+                    + list(proj_policy.get("sensitive_keywords", []))
+                )
+            )
+            path_effect = (
+                "block"
+                if "block" in {policy.get("sensitive_path_effect"), proj_policy.get("sensitive_path_effect")}
+                else policy.get("sensitive_path_effect", "approval_required")
+            )
+            kw_effect = (
+                "block"
+                if "block" in {policy.get("sensitive_keyword_effect", "block"), proj_policy.get("sensitive_keyword_effect")}
+                else policy.get("sensitive_keyword_effect", "block")
+            )
             engine = PolicyEngine(
                 self.config.projects[matched_project]["root"],
                 trusted_destinations=policy.get("trusted_destinations", []),
                 session_risk={},
                 approval_threshold=policy.get("approval_threshold", 4),
                 block_threshold=policy.get("block_threshold", 8),
+                sensitive_path_globs=combined_globs,
+                sensitive_path_effect=path_effect,
+                sensitive_keywords=combined_keywords,
+                sensitive_keyword_effect=kw_effect,
             )
             if resolved_cwd is not None and resolved_cwd.is_relative_to(engine.WORKSPACE):
                 engine.BASE_CWD = resolved_cwd

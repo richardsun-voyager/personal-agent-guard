@@ -6,6 +6,8 @@ import sqlite3
 import time
 import uuid
 
+from .policy import CREDENTIAL_CONTENT_PATTERNS
+
 
 SECRET_KEY = re.compile(r"password|secret|token|credential|authorization|api[_-]?key|content|output|result", re.I)
 APPROVAL_SECRET_KEY = re.compile(r"password|secret|token|credential|authorization|api[_-]?key", re.I)
@@ -18,6 +20,10 @@ def _redact_string(value, max_chars, mark_truncation=False):
     value = re.sub(r"https?://[^\s/@]+:[^\s/@]+@", "https://[redacted]@", value)
     value = re.sub(r"(?i)bearer\s+\S+", "Bearer [redacted]", value)
     value = SECRET_TEXT.sub(r"\1=[redacted]", value)
+    for label, pattern in CREDENTIAL_CONTENT_PATTERNS:
+        if label in {"private_key", "api_token"}:
+            continue
+        value = pattern.sub(f"[redacted:{label}]", value)
     if len(value) > max_chars:
         if mark_truncation:
             return f"{value[:max_chars]}... [truncated {len(value) - max_chars} chars]"

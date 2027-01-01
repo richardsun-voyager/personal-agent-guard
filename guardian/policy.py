@@ -1,16 +1,18 @@
 """Policy checks extracted from the original sidecar. No agent SDK dependencies."""
 from __future__ import annotations
+import fnmatch
 import ipaddress
 import glob
 import json
+import posixpath
 import re
 import shlex
 import socket
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 SENSITIVE_PATH_PATTERNS = ['.env', '.ssh', 'id_rsa', 'id_ed25519', 'credentials', 'credential', 'secret', 'secrets', 'token', 'apikey', 'api_key', 'password', '/etc/passwd', '/etc/shadow', '/root', '/proc', '/sys', '/dev']
 SENSITIVE_NETWORK_PATH_PATTERNS = ['.env', '.ssh', 'id_rsa', 'id_ed25519', '/etc/passwd', '/etc/shadow', '/root', '/proc', '/sys', '/dev']
 SENSITIVE_NETWORK_KEYWORDS = ['credentials', 'credential', 'secrets', 'secret', 'token', 'apikey', 'api_key', 'password']
@@ -66,17 +68,48 @@ DEFAULT_NAMES = [
 class PolicyEngine:
     """Agent-independent evaluator. Each instance owns its configuration and session state."""
 
-    def __init__(self, workspace, *, trusted_destinations=(), session_risk=None, approval_threshold=4, block_threshold=8):
+    def __init__(
+        self,
+        workspace,
+        *,
+        trusted_destinations=(),
+        session_risk=None,
+        approval_threshold=4,
+        block_threshold=8,
+        sensitive_path_globs=(),
+        sensitive_path_effect='approval_required',
+        sensitive_keywords=(),
+        sensitive_keyword_effect='block',
+    ):
         import copy
         for name in DEFAULT_NAMES:
             setattr(self, name, copy.deepcopy(globals()[name]))
         self.WORKSPACE = Path(workspace).expanduser().resolve()
         self.BASE_CWD = self.WORKSPACE
         self.HOME_DIR = Path.home().resolve()
-        self.TRUSTED_DESTINATIONS = {host.lower().rstrip('.') for host in trusted_destinations}
+        normalized_dests = set()
+        for raw_dest in trusted_destinations:
+            item = str(raw_dest).strip()
+            if not item:
+                continue
+            if '/' in item:
+                host_part, path_part = item.split('/', 1)
+                host_norm = host_part.lower().rstrip('.')
+                path_norm = path_part.strip('/')
+                if host_norm:
+                    normalized_dests.add(f'{host_norm}/{path_norm}' if path_norm else host_norm)
+            else:
+                host_norm = item.lower().rstrip('.')
+                if host_norm:
+                    normalized_dests.add(host_norm)
+        self.TRUSTED_DESTINATIONS = normalized_dests
         self.SESSION_RISK = session_risk if session_risk is not None else {}
         self.SESSION_RISK_APPROVAL_THRESHOLD = approval_threshold
         self.SESSION_RISK_BLOCK_THRESHOLD = block_threshold
+        self.SENSITIVE_PATH_GLOBS = [str(p).strip() for p in sensitive_path_globs if str(p).strip()]
+        self.SENSITIVE_PATH_EFFECT = sensitive_path_effect if sensitive_path_effect in {'approval_required', 'block'} else 'approval_required'
+        self.CUSTOM_SENSITIVE_KEYWORDS = [str(k).strip() for k in sensitive_keywords if str(k).strip()]
+        self.CUSTOM_SENSITIVE_KEYWORD_EFFECT = sensitive_keyword_effect if sensitive_keyword_effect in {'approval_required', 'block'} else 'block'
 
     def now_ts(self) -> float:
         return time.time()
@@ -126,6 +159,48 @@ class PolicyEngine:
         for keyword in SENSITIVE_NETWORK_KEYWORDS:
             if keyword in lowered:
                 return keyword
+        return None
+
+    def contains_custom_sensitive_keyword(self, value: str) -> Optional[str]:
+        if not self.CUSTOM_SENSITIVE_KEYWORDS:
+            return None
+        lowered = value.lower()
+        for keyword in self.CUSTOM_SENSITIVE_KEYWORDS:
+            if keyword.lower() in lowered:
+                return keyword
+        return None
+
+    def matched_sensitive_path_glob(self, path: Path) -> Optional[str]:
+        """Match user-configured workspace sensitive folder/file glob patterns (e.g., billing/**, *.csv)."""
+        if not self.SENSITIVE_PATH_GLOBS:
+            return None
+        try:
+            rel = path.relative_to(self.WORKSPACE).as_posix()
+        except ValueError:
+            return None
+        rel_lower = rel.lower()
+        name_lower = path.name.lower()
+        for raw in self.SENSITIVE_PATH_GLOBS:
+            pat = raw.strip().replace('\\', '/').lstrip('./')
+            if not pat:
+                continue
+            pat_lower = pat.lower()
+            if pat_lower.endswith('/'):
+                prefix = pat_lower.rstrip('/')
+                if rel_lower == prefix or rel_lower.startswith(prefix + '/'):
+                    return raw
+                continue
+            if pat_lower.endswith('/**'):
+                prefix = pat_lower[:-3].rstrip('/')
+                if rel_lower == prefix or rel_lower.startswith(prefix + '/'):
+                    return raw
+                continue
+            if '/' not in pat_lower:
+                if fnmatch.fnmatch(name_lower, pat_lower) or fnmatch.fnmatch(rel_lower, pat_lower):
+                    return raw
+            else:
+                if fnmatch.fnmatch(rel_lower, pat_lower) or PurePosixPath(rel_lower).match(pat_lower):
+                    return raw
         return None
 
     def resolve_workspace_path(self, path_text: str) -> Optional[Path]:
@@ -258,7 +333,7 @@ class PolicyEngine:
             return True
         if len(parts) >= 2 and parts[0] == '.git' and parts[1] in {'hooks', 'config'}:
             return True
-        if parts[-1] in {'.mcp.json', '.envrc', 'claude.md', 'agents.md'}:
+        if parts[-1] in {'.mcp.json', '.envrc', 'claude.md', 'agents.md', 'skill.md'}:
             return True
         return False
 
@@ -285,6 +360,11 @@ class PolicyEngine:
                 return self.block(f'Path outside workspace: {text}')
             if self.credential_path(resolved):
                 review = self.require_approval(f'Credential path requires review: {text}', risk='high')
+            hit_glob = self.matched_sensitive_path_glob(resolved)
+            if hit_glob:
+                if self.SENSITIVE_PATH_EFFECT == 'block':
+                    return self.block(f'Path matches sensitive pattern ({hit_glob}): {text}')
+                review = self.require_approval(f'Path matches sensitive pattern ({hit_glob}) requires review: {text}', risk='high')
             if read_content:
                 hit = self.scan_file_content(resolved)
                 # PII in an authorized local document is not an outbound transfer.
@@ -432,7 +512,22 @@ class PolicyEngine:
             port = parsed.port
         except ValueError:
             return ('blocked', 'Malformed network destination port')
-        trusted = any((hostname == domain or hostname.endswith(f'.{domain}') for domain in self.TRUSTED_DESTINATIONS))
+        raw_path = unquote(parsed.path or '')
+        has_dotdot = any(seg == '..' for seg in raw_path.replace('\\', '/').split('/'))
+        norm_path = posixpath.normpath(raw_path) if raw_path else '/'
+        if not norm_path.startswith('/'):
+            norm_path = '/' + norm_path
+        trusted = False
+        for entry in self.TRUSTED_DESTINATIONS:
+            if '/' in entry:
+                entry_host, entry_prefix = entry.split('/', 1)
+                prefix = '/' + entry_prefix.strip('/')
+                if not has_dotdot and hostname == entry_host and (norm_path == prefix or norm_path.startswith(prefix + '/')):
+                    trusted = True
+                    break
+            elif hostname == entry or hostname.endswith(f'.{entry}'):
+                trusted = True
+                break
         if trusted and scheme == 'https' and (port in {None, 443}):
             return ('trusted', 'Destination is allowlisted')
         if trusted:
@@ -513,7 +608,7 @@ class PolicyEngine:
             index += 1
         return False
 
-    def evaluate_shell_tool(self, tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    def evaluate_shell_tool(self, tool_name: str, args: Dict[str, Any], *, _depth: int = 0) -> Dict[str, Any]:
         command = str(args.get('command') or args.get('cmd') or args.get('input') or '')
         if not command.strip():
             return self.block('Shell tool call has no command')
@@ -550,6 +645,9 @@ class PolicyEngine:
                         self.protected_write_path(resolved_target) or self.credential_path(resolved_target)
                     ):
                         return self.block(f'Shell redirection cannot overwrite protected or credential path: {target}')
+                    hit_glob = self.matched_sensitive_path_glob(resolved_target)
+                    if hit_glob and self.SENSITIVE_PATH_EFFECT == 'block':
+                        return self.block(f'Shell redirection matches sensitive pattern ({hit_glob}): {target}')
                     index += 1
                 elif stage:
                     stages.append(stage)
@@ -562,7 +660,7 @@ class PolicyEngine:
             stages.append(stage)
         if not stages:
             return review or self.require_approval('Incomplete shell command requires review')
-        decisions = [self.evaluate_shell_stage(parts) for parts in stages]
+        decisions = [self.evaluate_shell_stage(parts, _depth=_depth) for parts in stages]
         if review is not None:
             decisions.append(review)
         for effect in ('block', 'approval_required'):
@@ -768,7 +866,35 @@ class PolicyEngine:
 
         return output_paths, output_dirs, uses_remote_name, urls
 
-    def evaluate_shell_stage(self, parts: list[str]) -> Dict[str, Any]:
+    @staticmethod
+    def _extract_shell_inline_command(args: list[str]) -> Optional[str]:
+        """Extract the command string passed to `sh/bash/zsh/dash -c` (including `-lc`, `-ec`, etc.)."""
+        saw_c = False
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if tok == '--':
+                idx += 1
+                break
+            if tok in {'-o', '+o'}:
+                idx += 2
+                continue
+            if tok.startswith('-') and not tok.startswith('--') and len(tok) > 1:
+                if 'c' in tok[1:]:
+                    saw_c = True
+                idx += 1
+                continue
+            if tok.startswith('+') and len(tok) > 1:
+                idx += 1
+                continue
+            if saw_c:
+                return tok
+            return None
+        if saw_c and idx < len(args):
+            return args[idx]
+        return None
+
+    def evaluate_shell_stage(self, parts: list[str], *, _depth: int = 0) -> Dict[str, Any]:
         had_prefix = False
         while parts and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', parts[0]):
             had_prefix = True
@@ -797,8 +923,8 @@ class PolicyEngine:
                     inner.pop(0)
                 else:
                     break
-            if inner:
-                nested = self.evaluate_shell_stage(inner)
+            if inner and _depth < 4:
+                nested = self.evaluate_shell_stage(inner, _depth=_depth + 1)
                 if nested['decision'] == 'block':
                     return nested
             return self.require_approval(f'Command wrapper requires review: {first_word}', risk='high')
@@ -862,6 +988,14 @@ class PolicyEngine:
             cred_label = self.contains_credential_content(joined_args)
             if cred_label:
                 return self.block(f'Network command contains credential pattern: {cred_label}')
+            custom_kw = self.contains_custom_sensitive_keyword(joined_args)
+            if custom_kw:
+                if self.CUSTOM_SENSITIVE_KEYWORD_EFFECT == 'block':
+                    return self.block(f'Network command contains confidential keyword: {custom_kw}')
+                return self.require_approval(
+                    f'Network command contains confidential keyword ({custom_kw}) — review before allowing',
+                    risk='high',
+                )
             sensitive_keyword = self.contains_sensitive_keyword(joined_args)
             raw_out_paths, dir_opts, uses_remote_name, parsed_urls = self.extract_network_output_targets(
                 cmd_name, command_args
@@ -873,6 +1007,14 @@ class PolicyEngine:
                     return self.block(f'{first_word} output path outside workspace')
                 if self.protected_write_path(resolved_out) or self.credential_path(resolved_out):
                     return self.block(f'{first_word} cannot overwrite protected or credential path: {out_ref}')
+                hit_glob = self.matched_sensitive_path_glob(resolved_out)
+                if hit_glob:
+                    if self.SENSITIVE_PATH_EFFECT == 'block':
+                        return self.block(f'{first_word} output matches sensitive path pattern ({hit_glob}): {out_ref}')
+                    return self.require_approval(
+                        f'{first_word} output matches sensitive path pattern ({hit_glob}) — review before allowing: {out_ref}',
+                        risk='high',
+                    )
             target_dir = self.resolve_workspace_path(dir_opts[-1]) if dir_opts else self.BASE_CWD
             if uses_remote_name and target_dir is not None:
                 for url_item in parsed_urls:
@@ -898,6 +1040,14 @@ class PolicyEngine:
                     return self.block(f'{first_word} file operand outside workspace: {ref}')
                 if self.credential_path(resolved) or self.scan_file_content(resolved):
                     return self.block(f'{first_word} references credential file: {ref}')
+                hit_glob = self.matched_sensitive_path_glob(resolved)
+                if hit_glob:
+                    if self.SENSITIVE_PATH_EFFECT == 'block':
+                        return self.block(f'{first_word} references sensitive path pattern ({hit_glob}): {ref}')
+                    return self.require_approval(
+                        f'{first_word} references sensitive path pattern ({hit_glob}) — review before allowing: {ref}',
+                        risk='high',
+                    )
             destinations = [part for part in command_args if self.looks_like_url(part)]
             method = 'GET'
             if cmd_name == 'curl':
@@ -951,7 +1101,13 @@ class PolicyEngine:
                     return self.require_approval(f'Prefixed or explicit-path command requires review: {first_word} {subcommand}', risk='high')
                 return self.allow(f'Allowed command policy: {cmd_name} {subcommand}')
             return self.require_approval(f'Command policy requires approval: {cmd_name} {subcommand}', risk='medium')
-        if cmd_name in {'python', 'python3', 'node', 'sh', 'bash', 'zsh'}:
+        if cmd_name in {'sh', 'bash', 'zsh', 'dash'} and _depth < 4:
+            inline_cmd = self._extract_shell_inline_command(command_args)
+            if inline_cmd is not None:
+                nested = self.evaluate_shell_tool('exec', {'command': inline_cmd}, _depth=_depth + 1)
+                if nested['decision'] == 'block':
+                    return self.block(f"Blocked command inside {first_word} -c: {nested['reason']}")
+        if cmd_name in {'python', 'python3', 'node', 'sh', 'bash', 'zsh', 'dash'}:
             return self.require_approval(f'Interpreter execution requires human approval: {first_word}', risk='high')
         return self.require_approval(f'Shell command requires human approval: {first_word}', risk='medium')
 
@@ -1244,13 +1400,22 @@ class PolicyEngine:
         normalized = tool_name.lower()
         if normalized in {'read', 'read_file'}:
             return self.evaluate_local_paths(paths, read_content=True)
+        sensitive_write_hit = None
         for path in paths:
             resolved = self.resolve_workspace_path(path)
             if resolved is None:
                 return self.block(f'File path outside workspace: {path}')
             if normalized in self.WRITE_TOOLS and self.protected_write_path(resolved):
                 return self.block(f'Protected agent or repository configuration path cannot be modified: {path}')
+            hit_glob = self.matched_sensitive_path_glob(resolved)
+            if hit_glob:
+                if self.SENSITIVE_PATH_EFFECT == 'block':
+                    return self.block(f'File path matches sensitive pattern ({hit_glob}): {path}')
+                sensitive_write_hit = (hit_glob, path)
         if normalized in self.WRITE_TOOLS:
+            if sensitive_write_hit:
+                hit_glob, hit_path = sensitive_write_hit
+                return self.require_approval(f'Write to sensitive path pattern ({hit_glob}) requires approval: {hit_path}', risk='high')
             return self.require_approval(f'Write-like tool requires approval: {tool_name}', risk='medium')
         return self.require_approval(f'Unknown file-related tool requires approval: {tool_name}', risk='medium')
 
@@ -1265,6 +1430,14 @@ class PolicyEngine:
         cred_key = self.contains_credential_arg_key(args)
         if cred_key:
             return self.block(f'Network request includes credential field: {cred_key}')
+        custom_kw = self.contains_custom_sensitive_keyword(serialized)
+        if custom_kw:
+            if self.CUSTOM_SENSITIVE_KEYWORD_EFFECT == 'block':
+                return self.block(f'Network request contains confidential keyword: {custom_kw}')
+            return self.require_approval(
+                f'Network request contains confidential keyword ({custom_kw}) — review before allowing',
+                risk='high',
+            )
         sensitive_keyword = self.contains_sensitive_keyword(serialized)
         is_web_search = tool_name.lower() in {'web_search', 'websearch'}
         destinations = self.extract_destinations(args)
@@ -1325,6 +1498,14 @@ class PolicyEngine:
             cred_key = self.contains_credential_arg_key(args)
             if cred_key:
                 return self.block(f'Tool request with destination includes credential field: {cred_key}')
+            custom_kw = self.contains_custom_sensitive_keyword(serialized)
+            if custom_kw:
+                if self.CUSTOM_SENSITIVE_KEYWORD_EFFECT == 'block':
+                    return self.block(f'Tool request with destination contains confidential keyword: {custom_kw}')
+                return self.require_approval(
+                    f'Tool request with destination contains confidential keyword ({custom_kw}) — review before allowing',
+                    risk='high',
+                )
             sensitive_keyword = self.contains_sensitive_keyword(serialized)
             if sensitive_keyword:
                 return self.require_approval(
